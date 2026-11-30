@@ -4123,26 +4123,30 @@ class PackedTensorTest(unittest.TestCase):
             ("FLOAT4E2M1", ir.DataType.FLOAT4E2M1),
         ]
     )
-    def test_initialize_with_torch_tensor(self, _: str, dtype: ir.DataType):
-        packed_data = torch.tensor([424242], dtype=torch.uint32)
-        shape = _core.Shape([2, 4])
-
-        tensor = _core.PackedTensor(packed_data, dtype=dtype, shape=shape, name="test_packed")
-
-        self.assertEqual(tensor.dtype, dtype)
-        self.assertEqual(tensor.shape, shape)
-        self.assertEqual(tensor.name, "test_packed")
-        self.assertIs(tensor.raw, packed_data)
-        self.assertEqual(tensor.tobytes(), packed_data.numpy(force=True).tobytes())
-        np.testing.assert_array_equal(
-            tensor.numpy_packed().flatten(), packed_data.numpy(force=True).view(np.uint8)
-        )
-        np.testing.assert_array_equal(
-            tensor.numpy(),
-            _type_casting.unpack_4bitx2(
-                packed_data.numpy(force=True).view(np.uint8), dims=[2, 4]
-            ).view(dtype.numpy()),
-        )
+    def test_initialize_with_packed_words(self, _: str, dtype: ir.DataType):
+        words = np.arange(6, dtype=np.uint32).reshape(2, 3)
+        for raw in (words.T, np.array(424242, dtype=np.uint32)):
+            packed_bytes = np.frombuffer(raw.tobytes(), dtype=np.uint8)
+            shape = _core.Shape([2, packed_bytes.size])
+            for packed_data in (raw, torch.from_numpy(raw)):
+                with self.subTest(shape=raw.shape, backing=type(packed_data).__name__):
+                    tensor = _core.PackedTensor(
+                        packed_data, dtype=dtype, shape=shape, name="test_packed"
+                    )
+                    self.assertEqual(tensor.dtype, dtype)
+                    self.assertEqual(tensor.shape, shape)
+                    self.assertEqual(tensor.name, "test_packed")
+                    self.assertIs(tensor.raw, packed_data)
+                    self.assertEqual(tensor.tobytes(), raw.tobytes())
+                    np.testing.assert_array_equal(
+                        tensor.numpy_packed().flatten(), packed_bytes
+                    )
+                    np.testing.assert_array_equal(
+                        tensor.numpy(),
+                        _type_casting.unpack_4bitx2(packed_bytes, shape.numpy()).view(
+                            dtype.numpy()
+                        ),
+                    )
 
     @parameterized.parameterized.expand(
         [
@@ -4199,6 +4203,22 @@ class PackedTensorTest(unittest.TestCase):
 
     @parameterized.parameterized.expand(
         [
+            ("INT2", ir.DataType.INT2, ml_dtypes.int2, [-2, -1, 0, 1], [0x4E]),
+            ("UINT2", ir.DataType.UINT2, ml_dtypes.uint2, [0, 1, 2, 3], [0xE4]),
+            (
+                "FLOAT6E2M3",
+                ir.DataType.FLOAT6E2M3,
+                ml_dtypes.float6_e2m3fn,
+                [0, 1, 2, 3],
+                [0, 2, 81],
+            ),
+            (
+                "FLOAT6E3M2",
+                ir.DataType.FLOAT6E3M2,
+                ml_dtypes.float6_e3m2fn,
+                [0, 1, 2, 3],
+                [0, 3, 73],
+            ),
             ("INT4", ir.DataType.INT4, ml_dtypes.int4, [-8, -1, 0, 1], [0xF8, 0x10]),
             ("UINT4", ir.DataType.UINT4, ml_dtypes.uint4, [0, 1, 2, 7], [0x10, 0x72]),
             (
@@ -4213,17 +4233,16 @@ class PackedTensorTest(unittest.TestCase):
     def test_numpy_returns_unpacked_data_for_all_types(
         self, _: str, dtype: ir.DataType, np_dtype, values, packed_bytes
     ):
-        """Test that numpy() returns unpacked data for all 4-bit types."""
-        values_array = np.array(values, dtype=np_dtype)
+        """Unpack row-shaped storage into the logical tensor shape."""
+        values_array = np.tile(np.array(values, dtype=np_dtype), (2, 1))
 
         if packed_bytes is not None:
-            # Use pre-computed packed bytes for INT4 and UINT4
-            packed_data = np.array(packed_bytes, dtype=np.uint8)
+            packed_data = np.tile(np.array(packed_bytes, dtype=np.uint8), (2, 1))
         else:
             # Use type casting for FLOAT4E2M1
-            packed_data = _type_casting.pack_4bitx2(values_array)
+            packed_data = _type_casting.pack_4bitx2(values_array).reshape(2, -1)
 
-        shape = _core.Shape([len(values)])
+        shape = _core.Shape(values_array.shape)
         tensor = _core.PackedTensor(packed_data, dtype=dtype, shape=shape)
         result = tensor.numpy()
 

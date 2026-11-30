@@ -1326,8 +1326,10 @@ class PackedTensor(TensorBase, _protocols.TensorProtocol, Generic[TArrayCompatib
                     f"PackedTensor expects the value to be packed, but got {value.dtype} which is not packed. "
                     "Please pack the value or use `onnx_ir.Tensor`."
                 )
+            if value.itemsize > 1 and value.dtype.kind not in "iu":
+                raise TypeError(f"Packed words must have an integer dtype, got {value.dtype}.")
             # Check after shape and dtype is set
-            if value.size != self.nbytes:
+            if value.nbytes != self.nbytes:
                 raise ValueError(
                     f"Expected the packed array to be {self.nbytes} bytes (from shape {self.shape}), but got {value.nbytes} bytes"
                 )
@@ -1370,7 +1372,7 @@ class PackedTensor(TensorBase, _protocols.TensorProtocol, Generic[TArrayCompatib
         package are used. The values can be reinterpreted as bit representations
         using the ``.view()`` method.
         """
-        array = self.numpy_packed()
+        array = self.numpy_packed().ravel()
         # ONNX IR returns the unpacked arrays
         if self.dtype.bitwidth == 6:
             return _type_casting.unpack_6bit(array, self.shape.numpy()).view(
@@ -1395,6 +1397,9 @@ class PackedTensor(TensorBase, _protocols.TensorProtocol, Generic[TArrayCompatib
             raise ValueError(
                 f"Expected the packed array to be {self.nbytes} bytes (from shape {self.shape}), but got {array.nbytes} bytes"
             )
+        # Viewing words as bytes requires a contiguous last axis and at least one dimension.
+        if array.itemsize > 1 and (array.ndim == 0 or array.strides[-1] != array.itemsize):
+            array = np.ascontiguousarray(array)
         array = array.view(np.uint8)
         if self.dtype.bitwidth == 6:
             _type_casting._validate_packed_6bit(  # pylint: disable=protected-access
