@@ -1300,7 +1300,9 @@ class PackedTensor(TensorBase, _protocols.TensorProtocol, Generic[TArrayCompatib
 
         Raises:
             TypeError: If the value is not a numpy array compatible or a DLPack compatible object.
-            TypeError: If the value is a numpy array and the dtype is not uint8 or one of the ml_dtypes dtypes.
+            TypeError: If the tensor dtype is not a supported sub-byte type, or the backing
+                NumPy array contains unpacked sub-byte values or non-integer multibyte words.
+            ValueError: If the byte size of the backing NumPy array does not match the tensor shape.
         """
         super().__init__(name=name, doc_string=doc_string, metadata_props=metadata_props)
         if not _compatible_with_numpy(value) and not _compatible_with_dlpack(value):
@@ -1397,10 +1399,11 @@ class PackedTensor(TensorBase, _protocols.TensorProtocol, Generic[TArrayCompatib
             raise ValueError(
                 f"Expected the packed array to be {self.nbytes} bytes (from shape {self.shape}), but got {array.nbytes} bytes"
             )
-        # Viewing words as bytes requires a contiguous last axis and at least one dimension.
-        if array.itemsize > 1 and (array.ndim == 0 or array.strides[-1] != array.itemsize):
-            array = np.ascontiguousarray(array)
-        array = array.view(np.uint8)
+        try:
+            array = array.view(np.uint8)
+        except ValueError:
+            # NumPy < 1.23 requires C-contiguous words; later versions need only the last axis.
+            array = np.ascontiguousarray(array).view(np.uint8)
         if self.dtype.bitwidth == 6:
             _type_casting._validate_packed_6bit(  # pylint: disable=protected-access
                 array.ravel(), self.shape.numpy()

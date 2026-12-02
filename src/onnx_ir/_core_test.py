@@ -4125,7 +4125,8 @@ class PackedTensorTest(unittest.TestCase):
     )
     def test_initialize_with_packed_words(self, _: str, dtype: ir.DataType):
         words = np.arange(6, dtype=np.uint32).reshape(2, 3)
-        for raw in (words.T, np.array(424242, dtype=np.uint32)):
+        transposed = np.arange(24, dtype=np.uint32).reshape(2, 3, 4).transpose(1, 0, 2)
+        for raw in (words.T, transposed, np.array(424242, dtype=np.uint32)):
             packed_bytes = np.frombuffer(raw.tobytes(), dtype=np.uint8)
             shape = _core.Shape([2, packed_bytes.size])
             for packed_data in (raw, torch.from_numpy(raw)):
