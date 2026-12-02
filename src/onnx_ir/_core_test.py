@@ -4166,14 +4166,18 @@ class PackedTensorTest(unittest.TestCase):
     def test_rejects_unsupported_packed_buffer_dtype(self):
         for dtype in (np.int8, np.uint16, np.int32, np.uint64, np.float32):
             raw = np.zeros(1, dtype=dtype)
-            for backing in (raw, torch.from_numpy(raw)):
-                with (
-                    self.subTest(dtype=dtype, backing=type(backing).__name__),
-                    self.assertRaisesRegex(TypeError, "native-endian uint8 or uint32"),
-                ):
-                    _core.PackedTensor(
-                        backing, dtype=ir.DataType.UINT4, shape=[2 * raw.nbytes]
-                    )
+            shape = [2 * raw.nbytes]
+            with (
+                self.subTest(dtype=dtype, backing="NumPy"),
+                self.assertRaisesRegex(TypeError, "native-endian uint8 or uint32"),
+            ):
+                _core.PackedTensor(raw, dtype=ir.DataType.UINT4, shape=shape)
+            with self.subTest(dtype=dtype, backing="PyTorch"):
+                tensor = _core.PackedTensor(
+                    torch.from_numpy(raw), dtype=ir.DataType.UINT4, shape=shape
+                )
+                with self.assertRaisesRegex(TypeError, "native-endian uint8 or uint32"):
+                    tensor.numpy_packed()
         raw = np.zeros(1, dtype=np.dtype(np.uint32).newbyteorder("S"))
         with self.assertRaisesRegex(TypeError, "native-endian uint8 or uint32"):
             _core.PackedTensor(raw, dtype=ir.DataType.UINT4, shape=[8])
