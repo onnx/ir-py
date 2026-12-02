@@ -4124,13 +4124,19 @@ class PackedTensorTest(unittest.TestCase):
         ]
     )
     def test_initialize_with_packed_words(self, _: str, dtype: ir.DataType):
-        words = np.arange(6, dtype=np.uint32).reshape(2, 3)
-        transposed = np.arange(24, dtype=np.uint32).reshape(2, 3, 4).transpose(1, 0, 2)
-        for raw in (words.T, transposed, np.array(424242, dtype=np.uint32)):
-            packed_bytes = np.frombuffer(raw.tobytes(), dtype=np.uint8)
+        words = np.arange(6, dtype=np.uint32) * np.uint32(0x1020304)
+        for raw in (np.arange(6, dtype=np.uint8), words, words[::2], words[::-1], words[:0]):
+            packed_bytes = np.frombuffer(
+                raw.astype(raw.dtype.newbyteorder("<")).tobytes(), dtype=np.uint8
+            )
             shape = _core.Shape([2, packed_bytes.size])
-            for packed_data in (raw, torch.from_numpy(raw)):
-                with self.subTest(shape=raw.shape, backing=type(packed_data).__name__):
+            for packed_data in (raw, torch.from_numpy(raw.copy())):
+                with self.subTest(
+                    dtype=raw.dtype,
+                    shape=raw.shape,
+                    strides=raw.strides,
+                    backing=type(packed_data).__name__,
+                ):
                     tensor = _core.PackedTensor(
                         packed_data, dtype=dtype, shape=shape, name="test_packed"
                     )
@@ -4138,16 +4144,63 @@ class PackedTensorTest(unittest.TestCase):
                     self.assertEqual(tensor.shape, shape)
                     self.assertEqual(tensor.name, "test_packed")
                     self.assertIs(tensor.raw, packed_data)
-                    self.assertEqual(tensor.tobytes(), raw.tobytes())
-                    np.testing.assert_array_equal(
-                        tensor.numpy_packed().flatten(), packed_bytes
-                    )
+                    self.assertEqual(tensor.tobytes(), packed_bytes.tobytes())
+                    np.testing.assert_array_equal(tensor.numpy_packed(), packed_bytes)
                     np.testing.assert_array_equal(
                         tensor.numpy(),
                         _type_casting.unpack_4bitx2(packed_bytes, shape.numpy()).view(
                             dtype.numpy()
                         ),
                     )
+
+    def test_rejects_non_1d_packed_buffer(self):
+        for shape in ((), (1, 1), (1, 1, 1)):
+            raw = np.zeros(shape, dtype=np.uint8)
+            for backing in (raw, torch.from_numpy(raw)):
+                with (
+                    self.subTest(shape=shape, backing=type(backing).__name__),
+                    self.assertRaisesRegex(ValueError, "Expected a 1D packed buffer"),
+                ):
+                    _core.PackedTensor(backing, dtype=ir.DataType.UINT4, shape=[2])
+
+    def test_rejects_unsupported_packed_buffer_dtype(self):
+        for dtype in (np.int8, np.uint16, np.int32, np.uint64, np.float32):
+            raw = np.zeros(1, dtype=dtype)
+            for backing in (raw, torch.from_numpy(raw)):
+                with (
+                    self.subTest(dtype=dtype, backing=type(backing).__name__),
+                    self.assertRaisesRegex(TypeError, "native-endian uint8 or uint32"),
+                ):
+                    _core.PackedTensor(
+                        backing, dtype=ir.DataType.UINT4, shape=[2 * raw.nbytes]
+                    )
+        raw = np.zeros(1, dtype=np.dtype(np.uint32).newbyteorder("S"))
+        with self.assertRaisesRegex(TypeError, "native-endian uint8 or uint32"):
+            _core.PackedTensor(raw, dtype=ir.DataType.UINT4, shape=[8])
+
+    def test_validates_backing_after_array_conversion(self):
+        class ArrayWithoutMetadata:
+            def __init__(self, array):
+                self.array = array
+
+            def __array__(self, dtype=None, copy=None):
+                return self.array
+
+        for raw, error, message in (
+            (np.zeros((1, 1), dtype=np.uint8), ValueError, "Expected a 1D packed buffer"),
+            (np.zeros(1, dtype=np.int8), TypeError, "native-endian uint8 or uint32"),
+            (
+                np.zeros(2, dtype=np.uint8),
+                ValueError,
+                "Expected the packed array to be 1 bytes",
+            ),
+        ):
+            with self.subTest(shape=raw.shape, dtype=raw.dtype):
+                tensor = _core.PackedTensor(
+                    ArrayWithoutMetadata(raw), dtype=ir.DataType.UINT4, shape=[2]
+                )
+                with self.assertRaisesRegex(error, message):
+                    tensor.numpy_packed()
 
     @parameterized.parameterized.expand(
         [
@@ -4234,14 +4287,14 @@ class PackedTensorTest(unittest.TestCase):
     def test_numpy_returns_unpacked_data_for_all_types(
         self, _: str, dtype: ir.DataType, np_dtype, values, packed_bytes
     ):
-        """Unpack row-shaped storage into the logical tensor shape."""
+        """Unpack 1D storage into the logical tensor shape."""
         values_array = np.tile(np.array(values, dtype=np_dtype), (2, 1))
 
         if packed_bytes is not None:
-            packed_data = np.tile(np.array(packed_bytes, dtype=np.uint8), (2, 1))
+            packed_data = np.tile(np.array(packed_bytes, dtype=np.uint8), 2)
         else:
             # Use type casting for FLOAT4E2M1
-            packed_data = _type_casting.pack_4bitx2(values_array).reshape(2, -1)
+            packed_data = _type_casting.pack_4bitx2(values_array)
 
         shape = _core.Shape(values_array.shape)
         tensor = _core.PackedTensor(packed_data, dtype=dtype, shape=shape)

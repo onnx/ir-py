@@ -1291,7 +1291,7 @@ class PackedTensor(TensorBase, _protocols.TensorProtocol, Generic[TArrayCompatib
 
         Args:
             value: The backing data of the tensor. It can be a numpy array compatible object or a DLPack compatible object.
-                The value MUST be packed in an integer dtype.
+                The packed buffer must be one-dimensional with native-endian ``uint8`` or ``uint32`` dtype.
             dtype: The data type of the tensor. Must be a supported sub-byte data type.
             shape: The shape of the tensor.
             name: The name of the tensor.
@@ -1301,8 +1301,9 @@ class PackedTensor(TensorBase, _protocols.TensorProtocol, Generic[TArrayCompatib
         Raises:
             TypeError: If the value is not a numpy array compatible or a DLPack compatible object.
             TypeError: If the tensor dtype is not a supported sub-byte type, or the backing
-                NumPy array contains unpacked sub-byte values or non-integer multibyte words.
-            ValueError: If the byte size of the backing NumPy array does not match the tensor shape.
+                buffer is not packed as uint8 or uint32.
+            ValueError: If the backing buffer is not one-dimensional or its byte count
+                does not match the logical tensor shape.
         """
         super().__init__(name=name, doc_string=doc_string, metadata_props=metadata_props)
         if not _compatible_with_numpy(value) and not _compatible_with_dlpack(value):
@@ -1314,27 +1315,45 @@ class PackedTensor(TensorBase, _protocols.TensorProtocol, Generic[TArrayCompatib
         self._dtype = dtype
         self._raw = value
 
-        if isinstance(value, np.ndarray):
-            if (
-                value.dtype == ml_dtypes.float4_e2m1fn
-                or value.dtype == ml_dtypes.uint4
-                or value.dtype == ml_dtypes.int4
-                or value.dtype == ml_dtypes.uint2
-                or value.dtype == ml_dtypes.int2
-                or value.dtype == ml_dtypes.float6_e2m3fn
-                or value.dtype == ml_dtypes.float6_e3m2fn
-            ):
+        self._validate_backing(value)
+
+    def _validate_backing(self, value: TArrayCompatible | np.ndarray) -> None:
+        dtype = getattr(value, "dtype", None)
+        if dtype is not None:
+            dtype_name = str(dtype).removeprefix("torch.")
+            if dtype_name in {
+                "float4_e2m1fn",
+                "uint4",
+                "int4",
+                "uint2",
+                "int2",
+                "float6_e2m3fn",
+                "float6_e3m2fn",
+            }:
                 raise TypeError(
-                    f"PackedTensor expects the value to be packed, but got {value.dtype} which is not packed. "
-                    "Please pack the value or use `onnx_ir.Tensor`."
+                    f"PackedTensor expects the value to be packed, but got unpacked {dtype}. "
+                    "Pack it into a 1D uint8 or uint32 buffer or use `onnx_ir.Tensor`."
                 )
-            if value.itemsize > 1 and value.dtype.kind not in "iu":
-                raise TypeError(f"Packed words must have an integer dtype, got {value.dtype}.")
-            # Check after shape and dtype is set
-            if value.nbytes != self.nbytes:
-                raise ValueError(
-                    f"Expected the packed array to be {self.nbytes} bytes (from shape {self.shape}), but got {value.nbytes} bytes"
+            if dtype_name not in {"uint8", "uint32"}:
+                raise TypeError(
+                    f"Expected a native-endian uint8 or uint32 packed buffer, got {dtype}. "
+                    "Provide the packed bytes as a 1D uint8 or uint32 array."
                 )
+        ndim = getattr(value, "ndim", None)
+        shape = getattr(value, "shape", None)
+        if ndim is None and shape is not None:
+            ndim = len(shape)
+        if ndim is not None and ndim != 1:
+            raise ValueError(
+                f"Expected a 1D packed buffer, got ndim={ndim} (shape {shape}). "
+                "Reshape the packed buffer with `.reshape(-1)`."
+            )
+        nbytes = getattr(value, "nbytes", None)
+        if nbytes is not None and nbytes != self.nbytes:
+            raise ValueError(
+                f"Expected the packed array to be {self.nbytes} bytes (from shape {self.shape}), "
+                f"but got {nbytes} bytes. Supply a buffer of the expected byte count or correct the logical shape."
+            )
 
     def __array__(self, dtype: Any = None, copy: bool = False) -> np.ndarray:
         return self.numpy()
@@ -1374,7 +1393,7 @@ class PackedTensor(TensorBase, _protocols.TensorProtocol, Generic[TArrayCompatib
         package are used. The values can be reinterpreted as bit representations
         using the ``.view()`` method.
         """
-        array = self.numpy_packed().ravel()
+        array = self.numpy_packed()
         # ONNX IR returns the unpacked arrays
         if self.dtype.bitwidth == 6:
             return _type_casting.unpack_6bit(array, self.shape.numpy()).view(
@@ -1387,7 +1406,12 @@ class PackedTensor(TensorBase, _protocols.TensorProtocol, Generic[TArrayCompatib
         return _type_casting.unpack_4bitx2(array, self.shape.numpy()).view(self.dtype.numpy())
 
     def numpy_packed(self) -> npt.NDArray[np.uint8]:
-        """Return the tensor as a packed array."""
+        """Return the packed tensor as a 1D uint8 array in little-endian byte order.
+
+        Raises:
+            TypeError: If the backing buffer is not native-endian uint8 or uint32.
+            ValueError: If the backing buffer is not 1D or does not match the logical tensor size.
+        """
         if isinstance(self._raw, np.ndarray) or _compatible_with_numpy(self._raw):
             array = np.asarray(self._raw)
         else:
@@ -1395,18 +1419,14 @@ class PackedTensor(TensorBase, _protocols.TensorProtocol, Generic[TArrayCompatib
                 f"Bug: Expected DLPack or Numpy compatible objects, got {type(self._raw)}"
             )
             array = np.from_dlpack(self._raw)
-        if array.nbytes != self.nbytes:
-            raise ValueError(
-                f"Expected the packed array to be {self.nbytes} bytes (from shape {self.shape}), but got {array.nbytes} bytes"
-            )
-        try:
-            array = array.view(np.uint8)
-        except ValueError:
-            # NumPy < 1.23 requires C-contiguous words; later versions need only the last axis.
+        self._validate_backing(array)
+        if array.dtype == np.uint32:
+            if not _IS_LITTLE_ENDIAN:
+                array = array.astype("<u4")
             array = np.ascontiguousarray(array).view(np.uint8)
         if self.dtype.bitwidth == 6:
             _type_casting._validate_packed_6bit(  # pylint: disable=protected-access
-                array.ravel(), self.shape.numpy()
+                array, self.shape.numpy()
             )
         return array
 
