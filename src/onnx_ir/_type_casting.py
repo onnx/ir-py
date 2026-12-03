@@ -39,11 +39,8 @@ def unpack_4bitx2(data: npt.NDArray[np.uint8], dims: Sequence[int]) -> npt.NDArr
     """
     assert data.dtype == np.uint8, "Input data must be of type uint8"
     result = np.empty([data.size * 2], dtype=data.dtype)
-    array_low = data & np.uint8(0x0F)
-    array_high = data & np.uint8(0xF0)
-    array_high >>= np.uint8(4)
-    result[0::2] = array_low
-    result[1::2] = array_high
+    np.bitwise_and(data, np.uint8(0x0F), out=result[0::2])
+    np.right_shift(data, np.uint8(4), out=result[1::2])
     if result.size == np.prod(dims) + 1:
         # handle single-element padding due to odd number of elements
         result = result[:-1]
@@ -66,6 +63,14 @@ def pack_2bitx4(array: np.ndarray) -> npt.NDArray[np.uint8]:
     return array_flat[0::4] | array_flat[1::4] | array_flat[2::4] | array_flat[3::4]  # type: ignore[return-type]
 
 
+# Each entry copies four decoded uint8 lanes in one lookup.
+_UNPACKED_2BIT = (
+    ((np.arange(256, dtype=np.uint8)[:, None] >> np.arange(0, 8, 2, dtype=np.uint8)) & 3)
+    .view(np.uint32)
+    .ravel()
+)
+
+
 def unpack_2bitx4(data: npt.NDArray[np.uint8], dims: Sequence[int]) -> npt.NDArray[np.uint8]:
     """Convert a packed uint2 array to unpacked uint2 array represented as uint8.
 
@@ -77,17 +82,8 @@ def unpack_2bitx4(data: npt.NDArray[np.uint8], dims: Sequence[int]) -> npt.NDArr
         A numpy array of int8/uint8 reshaped to dims.
     """
     assert data.dtype == np.uint8, "Input data must be of type uint8"
-    result = np.empty([data.size * 4], dtype=data.dtype)
-    result[0::4] = data & np.uint8(0x03)
-    result[1::4] = (data & np.uint8(0x0C)) >> np.uint8(2)
-    result[2::4] = (data & np.uint8(0x30)) >> np.uint8(4)
-    result[3::4] = (data & np.uint8(0xC0)) >> np.uint8(6)
-    total_elements = int(np.prod(dims))
-    if result.size > total_elements:
-        # handle padding due to element count not being a multiple of 4
-        result = result[:total_elements]
-    result.resize(dims, refcheck=False)
-    return result
+    result = _UNPACKED_2BIT[data].view(np.uint8)
+    return result[: math.prod(dims)].reshape(dims)
 
 
 def _validate_6bit_values(array: np.ndarray) -> None:
