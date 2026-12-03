@@ -50,8 +50,9 @@ from typing import (
 from onnx_ir import _enums
 
 if typing.TYPE_CHECKING:
+    from typing import TypeAlias
+
     import numpy as np
-    from typing_extensions import TypeAlias
 
     from onnx_ir._multi_device import ModelConfiguration, NodeDeviceConfiguration
 
