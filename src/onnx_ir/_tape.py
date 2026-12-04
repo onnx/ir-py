@@ -7,14 +7,13 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import (
     Any,
-    Optional,
 )
 
 import onnx_ir as ir
 from onnx_ir import _convenience
 
 # A type representing the domains/versions used in creating nodes in IR.
-UsedOpsets = set[tuple[str, Optional[int]]]
+UsedOpsets = set[tuple[str, int | None]]
 
 
 class Tape:

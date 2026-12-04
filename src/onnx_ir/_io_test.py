@@ -12,7 +12,6 @@ import numpy as np
 
 import onnx_ir as ir
 from onnx_ir import _io
-from onnx_ir._polyfill import zip
 
 
 def _create_initializer(tensor: ir.TensorProtocol) -> ir.Value:

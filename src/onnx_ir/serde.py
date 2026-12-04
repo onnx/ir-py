@@ -69,8 +69,8 @@ import collections
 import dataclasses
 import logging
 import os
-from collections.abc import Iterable, Mapping, Sequence
-from typing import Any, Callable
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Any
 
 import numpy as np
 import onnx  # ruff: ignore[banned-api]
@@ -399,6 +399,10 @@ class TensorProtoTensor(_core.TensorBase):  # pylint: disable=too-many-ancestors
 
         External tensors are not supported by this class. Use
         :class:`onnx_ir.ExternalTensor` instead.
+
+        .. versionchanged:: 1.2.0
+            ``STRING`` tensors return ``dtype=object`` arrays of raw ``bytes``
+            instead of fixed-width ``numpy.bytes_`` arrays.
 
         Raises:
             ValueError: If the data type is UNDEFINED.

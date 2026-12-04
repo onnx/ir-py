@@ -5,8 +5,7 @@
 from __future__ import annotations
 
 import unittest
-from collections.abc import Sequence
-from typing import Callable
+from collections.abc import Callable, Sequence
 
 import onnx
 

@@ -10,7 +10,7 @@ authors = [
     {name = "ONNX Contributors", email = "onnx-technical-discuss@lists.lfaidata.foundation"},
 ]
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = "Apache-2.0"
 license-files = ["LICEN[CS]E*"]
 classifiers = [
@@ -44,7 +44,7 @@ warn_unused_ignores = false
 
 [tool.ruff]
 line-length = 95
-target-version = "py39"
+target-version = "py310"
 
 [tool.ruff.lint]
 select = [
