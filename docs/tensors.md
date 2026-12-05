@@ -75,12 +75,29 @@ To create a tensor from objects other than NumPy array, you need to specify the 
 
 Use {py:class}`onnx_ir.StringTensor <onnx_ir.StringTensor>` to create a string tensor.
 
-<!-- TODO(justinchuby): Document make tensor helper -->
+### Convenience tensor constructor
+
+Use {py:func}`onnx_ir.tensor` to create the appropriate tensor implementation
+from Python values, NumPy-compatible arrays, PyTorch tensors, or `TensorProto`:
+
+```python
+weights = ir.tensor(
+    [[1.0, 2.0], [3.0, 4.0]],
+    dtype=ir.DataType.FLOAT,
+    name="weights",
+)
+```
+
+When creating tensors from plain Python values, specify `dtype` when the operator
+requires a particular ONNX element type. Array-backed inputs preserve their
+compatible dtype.
 
 ### Sparse Tensor
 
-Sparse tensors are not yet supported, but they are on our roadmap.
+Sparse tensor types and attributes can be represented, but a general-purpose
+sparse tensor data implementation is not currently provided.
 
+(from-tensorprotos-and-back)=
 ## From `TensorProto`s and back
 
 In the following scenario, we show how to go from a `TensorProto` to an `onnx_ir.Tensor`, run some computation, then turn it back to an `onnx_ir.Tensor` and finally `TensorProto`
@@ -139,16 +156,17 @@ In the following scenario, we show how to go from a `TensorProto` to an `onnx_ir
     print("tensor_mean.raw:", tensor_mean.raw)
 ```
 
-## Working with non-native NumPy dtypes: bfloat16, float8, int4, int2
+## Working with non-native NumPy dtypes: bfloat16, float8, float6, int4, int2
 
-`onnx_ir.Tensor.numpy()` produces a NumPy array representation of the tensor's value. When the tensor has dtype `BFLOAT16`, `FLOAT8[...]`, `[U]INT4`, or `[U]INT2` which are not supported by NumPy, we use dtypes from the `ml_dtypes` package.
+`onnx_ir.Tensor.numpy()` produces a NumPy array representation of the tensor's value. When the tensor has dtype `BFLOAT16`, `FLOAT8[...]`, `FLOAT6[...]`, `[U]INT4`, or `[U]INT2` which are not supported by NumPy, we use dtypes from the `ml_dtypes` package.
 
-`uint4`/`int4` and `uint2`/`int2` are always unpacked; **`tobyte()` produces a packed representation** as expected.
+`float6`, `uint4`/`int4`, and `uint2`/`int2` are always unpacked; **`tobytes()` produces a packed representation** as expected.
 
 Initialization of `onnx_ir.Tensor` requires the NumPy array to follow the following typing constraints, or have a `ml_dtypes` dtype.
 
 - `int8` for (unpacked) int4 or int2, with the sign bit extended to 8 bits.
 - `uint8` for (unpacked) uint4 or uint2.
+- `uint8` for (unpacked) float6.
 - `uint8` for 8-bit data types like float8.
 - `uint16` for bfloat16.
 

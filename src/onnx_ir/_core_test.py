@@ -1,9 +1,10 @@
 # Copyright (c) ONNX Project Contributors
 # SPDX-License-Identifier: Apache-2.0
-# ruff: noqa: N802
+# ruff: file-ignore[invalid-function-name]
 from __future__ import annotations
 
 import copy
+import errno
 import io
 import os
 import pathlib
@@ -21,6 +22,32 @@ import torch
 
 import onnx_ir as ir
 from onnx_ir import _core, _type_casting
+
+
+def _copy_file_range_with_portable_os_calls(
+    src_fd: int,
+    dst_fd: int,
+    count: int,
+    *,
+    offset_src: int | None,
+    offset_dst: int | None,
+) -> int:
+    """Emulate explicit-offset copy_file_range without Unix-only pread/pwrite."""
+    assert offset_src is not None
+    assert offset_dst is not None
+    src_position = os.lseek(src_fd, 0, os.SEEK_CUR)
+    dst_position = os.lseek(dst_fd, 0, os.SEEK_CUR)
+    try:
+        os.lseek(src_fd, offset_src, os.SEEK_SET)
+        data = os.read(src_fd, count)
+        os.lseek(dst_fd, offset_dst, os.SEEK_SET)
+        written = 0
+        while written < len(data):
+            written += os.write(dst_fd, data[written:])
+        return written
+    finally:
+        os.lseek(src_fd, src_position, os.SEEK_SET)
+        os.lseek(dst_fd, dst_position, os.SEEK_SET)
 
 
 class TensorTest(unittest.TestCase):
@@ -64,6 +91,8 @@ class TensorTest(unittest.TestCase):
             ("uint2", np.uint8, ir.DataType.UINT2),
             ("uint4", np.uint8, ir.DataType.UINT4),
             ("float4e2m1", np.uint8, ir.DataType.FLOAT4E2M1),
+            ("float6e2m3", np.uint8, ir.DataType.FLOAT6E2M3),
+            ("float6e3m2", np.uint8, ir.DataType.FLOAT6E3M2),
         ]
     )
     def test_init_with_non_native_numpy_dtype(self, _: str, np_dtype, dtype: ir.DataType):
@@ -224,6 +253,46 @@ class TensorTest(unittest.TestCase):
         assert len(array) % 2 == 1
         tensor = _core.Tensor(array, dtype=ir.DataType.FLOAT4E2M1)
         self.assertEqual(tensor.tobytes(), b"\x10r\x0f")
+
+    @parameterized.parameterized.expand(
+        [
+            ("FLOAT6E2M3", ir.DataType.FLOAT6E2M3, ml_dtypes.float6_e2m3fn),
+            ("FLOAT6E3M2", ir.DataType.FLOAT6E3M2, ml_dtypes.float6_e3m2fn),
+        ]
+    )
+    def test_tobytes_returns_packed_data_for_float6(
+        self, _: str, dtype: ir.DataType, np_dtype
+    ):
+        array = np.array([1, 2, 3, 4], dtype=np.uint8).view(np_dtype)
+        tensor = _core.Tensor(array, dtype=dtype)
+        self.assertEqual(tensor.tobytes(), b"\x81\x30\x10")
+
+    def test_initialize_rejects_mismatched_float6_dtype(self):
+        array = np.array([1.0], dtype=ml_dtypes.float6_e3m2fn)
+        with self.assertRaisesRegex(TypeError, "ml_dtypes.float6"):
+            _core.Tensor(array, dtype=ir.DataType.FLOAT6E2M3)
+
+    def test_initialize_string_tensor(self):
+        array = np.array(["value"])
+        tensor = _core.Tensor(array)
+        self.assertEqual(tensor.dtype, ir.DataType.STRING)
+        np.testing.assert_array_equal(tensor.numpy(), array)
+
+    @parameterized.parameterized.expand(
+        [
+            ("uint8", np.uint8, ir.DataType.FLOAT6E2M3),
+            ("FLOAT6E2M3", ml_dtypes.float6_e2m3fn, ir.DataType.FLOAT6E2M3),
+            ("FLOAT6E3M2", ml_dtypes.float6_e3m2fn, ir.DataType.FLOAT6E3M2),
+        ]
+    )
+    def test_initialize_rejects_noncanonical_float6_bits(
+        self, _: str, np_dtype, dtype: ir.DataType
+    ):
+        array = np.array([64], dtype=np.uint8)
+        if np_dtype != np.uint8:
+            array = array.view(np_dtype)
+        with self.assertRaisesRegex(ValueError, r"range \[0, 63\]"):
+            _core.Tensor(array, dtype=dtype)
 
     def test_metadata(self):
         array = np.random.rand(1, 2).astype(np.float32)
@@ -509,6 +578,33 @@ class ExternalTensorTest(unittest.TestCase):
         np.testing.assert_equal(tensor, self.data)
         # Ensure repeated reads are consistent
         np.testing.assert_equal(tensor, self.data)
+
+    def test_tofile_raises_oserror_when_backing_file_is_truncated(self):
+        # tofile copies ``length`` bytes from the backing file in chunks. If
+        # the file is shorter than expected (e.g. the data file was truncated
+        # or replaced) the loop must raise an actionable OSError instead of
+        # spinning forever on empty reads.
+        external_data_name = "short.bin"
+        data = np.arange(64, dtype=np.float32)
+        full_bytes = data.tobytes()
+        data_path = pathlib.Path(self.base_path) / external_data_name
+        with open(data_path, "wb") as f:
+            f.write(full_bytes)
+        tensor = _core.ExternalTensor(
+            external_data_name,
+            offset=0,
+            length=len(full_bytes),
+            dtype=ir.DataType.FLOAT,
+            base_dir=self.base_path,
+            name="w",
+            shape=_core.Shape(data.shape),
+        )
+        # Truncate the backing file so it is shorter than ``length``.
+        with open(data_path, "wb") as f:
+            f.write(full_bytes[: len(full_bytes) // 2])
+        buffer = io.BytesIO()
+        with self.assertRaisesRegex(OSError, "shorter than expected"):
+            tensor.tofile(buffer)
 
     def test_load_raises_on_path_traversal(self):
         tensor = _core.ExternalTensor(
@@ -887,11 +983,16 @@ class ExternalTensorTest(unittest.TestCase):
             # about permission errors
             del tensor
 
-    def test_external_tensor_float4e2m1(self):
-        expected_array = np.array([0, 1, 2, 7, 15]).view(ml_dtypes.float4_e2m1fn)
-        tensor_proto = ir.serde.serialize_tensor(
-            ir.Tensor(expected_array, dtype=ir.DataType.FLOAT4E2M1)
-        )
+    @parameterized.parameterized.expand(
+        [
+            ("FLOAT4E2M1", ir.DataType.FLOAT4E2M1, ml_dtypes.float4_e2m1fn),
+            ("FLOAT6E2M3", ir.DataType.FLOAT6E2M3, ml_dtypes.float6_e2m3fn),
+            ("FLOAT6E3M2", ir.DataType.FLOAT6E3M2, ml_dtypes.float6_e3m2fn),
+        ]
+    )
+    def test_external_tensor_sub_byte_float(self, _: str, dtype: ir.DataType, np_dtype):
+        expected_array = np.array([0, 1, 2, 7, 15]).view(np_dtype)
+        tensor_proto = ir.serde.serialize_tensor(ir.Tensor(expected_array, dtype=dtype))
         with tempfile.TemporaryDirectory() as temp_dir:
             _to_external_tensor(tensor_proto, temp_dir, "tensor.bin")
             tensor = ir.serde.deserialize_tensor(tensor_proto, temp_dir)
@@ -910,6 +1011,94 @@ class ExternalTensorTest(unittest.TestCase):
             # Close the mmap file by deleting the reference to tensor so Windows doesn't complain
             # about permission errors
             del tensor
+
+    def test_tobytes_empty_tensor_repeated_conversions(self):
+        data_path = pathlib.Path(self.base_path) / "empty.bin"
+        data_path.write_bytes(b"")
+        for shape in ([0], [2, 0, 3]):
+            for dtype in (ir.DataType.FLOAT, ir.DataType.INT4, ir.DataType.FLOAT6E2M3):
+                for numpy_first in (False, True):
+                    with self.subTest(shape=shape, dtype=dtype, numpy_first=numpy_first):
+                        tensor = _core.ExternalTensor(
+                            data_path.name,
+                            offset=0,
+                            length=0,
+                            dtype=dtype,
+                            base_dir=self.base_path,
+                            name="empty",
+                            shape=_core.Shape(shape),
+                        )
+                        if numpy_first:
+                            tensor.numpy()
+                        for _ in range(2):
+                            self.assertEqual(tensor.tobytes(), b"")
+                            array = tensor.numpy()
+                            self.assertEqual(array.shape, tuple(shape))
+                            self.assertEqual(array.dtype, dtype.numpy())
+                            self.assertIs(tensor.numpy(), array)
+                        tensor.release()
+                        self.assertEqual(tensor.tobytes(), b"")
+
+    def test_tobytes_empty_tensor_preserves_file_access_errors(self):
+        for shape in ([0], [2, 0, 3]):
+            with self.subTest(shape=shape):
+                tensor = _core.ExternalTensor(
+                    "missing.bin",
+                    offset=0,
+                    length=0,
+                    dtype=ir.DataType.FLOAT,
+                    base_dir=self.base_path,
+                    name="empty",
+                    shape=_core.Shape(shape),
+                )
+                tensor.numpy()
+                for _ in range(2):
+                    with self.assertRaises(FileNotFoundError):
+                        tensor.tobytes()
+                with (
+                    unittest.mock.patch(
+                        "builtins.open", side_effect=PermissionError("Access denied")
+                    ),
+                    self.assertRaises(PermissionError),
+                ):
+                    tensor.tobytes()
+                tensor.invalidate()
+                with self.assertRaisesRegex(ValueError, "invalidated"):
+                    tensor.tobytes()
+
+    def test_tobytes_empty_tensor_checks_containment_after_numpy(self):
+        tensor = _core.ExternalTensor(
+            os.path.join("..", "outside.bin"),
+            offset=0,
+            length=0,
+            dtype=ir.DataType.FLOAT,
+            base_dir="",
+            name="empty",
+            shape=_core.Shape([2, 0, 3]),
+        )
+        tensor.numpy()
+        tensor.base_dir = self.base_path
+        with self.assertRaisesRegex(ValueError, "path traversal"):
+            tensor.tobytes()
+
+    def test_tobytes_empty_tensor_preserves_explicit_byte_range(self):
+        data_path = pathlib.Path(self.base_path) / "empty.bin"
+        data_path.write_bytes(b"prefixdata")
+        tensor = _core.ExternalTensor(
+            data_path.name,
+            offset=6,
+            length=4,
+            dtype=ir.DataType.FLOAT,
+            base_dir=self.base_path,
+            name="empty",
+            shape=_core.Shape([0]),
+        )
+        tensor.numpy()
+        self.assertEqual(tensor.tobytes(), b"data")
+        self.assertEqual(tensor.tobytes(), b"data")
+        data_path.write_bytes(b"prefix")
+        with self.assertRaisesRegex(OSError, "shorter than expected"):
+            tensor.tobytes()
 
     def test_tofile_basic(self):
         """Test ExternalTensor.tofile() with basic functionality."""
@@ -982,6 +1171,189 @@ class ExternalTensorTest(unittest.TestCase):
             # Verify the written data matches expected
             expected_data = self.data.tobytes()
             self.assertEqual(written_data, expected_data)
+
+    def test_tofile_uses_copy_file_range_when_available(self):
+        external_tensor = self.model.graph.initializer[1]
+        external_info = onnx.external_data_helper.ExternalDataInfo(external_tensor)
+        tensor = _core.ExternalTensor(
+            external_info.location,
+            offset=external_info.offset,
+            length=external_info.length,
+            dtype=ir.DataType.FLOAT16,
+            base_dir=self.base_path,
+            name="input2",
+            shape=_core.Shape(external_tensor.dims),
+        )
+        calls = []
+
+        def copy_file_range(src_fd, dst_fd, count, *, offset_src=None, offset_dst=None):
+            calls.append((count, offset_src, offset_dst))
+            return _copy_file_range_with_portable_os_calls(
+                src_fd,
+                dst_fd,
+                count,
+                offset_src=offset_src,
+                offset_dst=offset_dst,
+            )
+
+        with (
+            tempfile.NamedTemporaryFile() as output,
+            unittest.mock.patch.object(os, "copy_file_range", copy_file_range, create=True),
+        ):
+            output.write(b"prefix")
+            tensor.tofile(output)
+            output.seek(0)
+            written_data = output.read()
+
+        self.assertTrue(calls)
+        self.assertEqual(calls[0][1], external_info.offset)
+        self.assertEqual(calls[0][2], len(b"prefix"))
+        self.assertEqual(written_data, b"prefix" + self.data_float16.tobytes())
+
+    def test_tofile_falls_back_when_copy_file_range_is_unsupported(self):
+        external_tensor = self.model.graph.initializer[0]
+        external_info = onnx.external_data_helper.ExternalDataInfo(external_tensor)
+        tensor = _core.ExternalTensor(
+            external_info.location,
+            offset=external_info.offset,
+            length=external_info.length,
+            dtype=ir.DataType.FLOAT,
+            base_dir=self.base_path,
+            name="input",
+            shape=_core.Shape(external_tensor.dims),
+        )
+
+        with (
+            tempfile.NamedTemporaryFile() as output,
+            unittest.mock.patch.object(
+                os,
+                "copy_file_range",
+                side_effect=OSError(errno.EXDEV, "cross-device link"),
+                create=True,
+            ),
+        ):
+            tensor.tofile(output)
+            output.seek(0)
+            written_data = output.read()
+
+        self.assertEqual(written_data, self.data.tobytes())
+
+    def test_tofile_falls_back_when_destination_has_no_tell(self):
+        external_tensor = self.model.graph.initializer[0]
+        external_info = onnx.external_data_helper.ExternalDataInfo(external_tensor)
+        tensor = _core.ExternalTensor(
+            external_info.location,
+            offset=external_info.offset,
+            length=external_info.length,
+            dtype=ir.DataType.FLOAT,
+            base_dir=self.base_path,
+            name="input",
+            shape=_core.Shape(external_tensor.dims),
+        )
+
+        class FileWithoutTell:
+            def __init__(self, file):
+                self._file = file
+
+            def fileno(self):
+                return self._file.fileno()
+
+            def flush(self):
+                return self._file.flush()
+
+            def seek(self, offset, whence=os.SEEK_SET):
+                return self._file.seek(offset, whence)
+
+            def write(self, data):
+                return self._file.write(data)
+
+        with tempfile.NamedTemporaryFile() as output:
+            wrapped_output = FileWithoutTell(output)
+            with unittest.mock.patch.object(
+                os,
+                "copy_file_range",
+                side_effect=AssertionError("kernel copy requires tell()"),
+                create=True,
+            ):
+                tensor.tofile(wrapped_output)
+            output.seek(0)
+            written_data = output.read()
+
+        self.assertEqual(written_data, self.data.tobytes())
+
+    def test_tofile_continues_fallback_after_partial_kernel_copy(self):
+        external_tensor = self.model.graph.initializer[0]
+        external_info = onnx.external_data_helper.ExternalDataInfo(external_tensor)
+        tensor = _core.ExternalTensor(
+            external_info.location,
+            offset=external_info.offset,
+            length=external_info.length,
+            dtype=ir.DataType.FLOAT,
+            base_dir=self.base_path,
+            name="input",
+            shape=_core.Shape(external_tensor.dims),
+        )
+        call_count = 0
+
+        def copy_file_range(src_fd, dst_fd, count, *, offset_src=None, offset_dst=None):
+            nonlocal call_count
+            call_count += 1
+            if call_count > 1:
+                raise OSError(errno.EXDEV, "cross-device link")
+            return _copy_file_range_with_portable_os_calls(
+                src_fd,
+                dst_fd,
+                min(count, 3),
+                offset_src=offset_src,
+                offset_dst=offset_dst,
+            )
+
+        with (
+            tempfile.NamedTemporaryFile() as output,
+            unittest.mock.patch.object(os, "copy_file_range", copy_file_range, create=True),
+        ):
+            tensor.tofile(output)
+            output.seek(0)
+            written_data = output.read()
+
+        self.assertEqual(call_count, 2)
+        self.assertEqual(written_data, self.data.tobytes())
+
+    def test_tofile_does_not_use_copy_file_range_for_pipe(self):
+        external_tensor = self.model.graph.initializer[0]
+        external_info = onnx.external_data_helper.ExternalDataInfo(external_tensor)
+        tensor = _core.ExternalTensor(
+            external_info.location,
+            offset=external_info.offset,
+            length=external_info.length,
+            dtype=ir.DataType.FLOAT,
+            base_dir=self.base_path,
+            name="input",
+            shape=_core.Shape(external_tensor.dims),
+        )
+
+        class PipeBackedBytesIO(io.BytesIO):
+            def __init__(self, file_descriptor):
+                super().__init__()
+                self._file_descriptor = file_descriptor
+
+            def fileno(self):
+                return self._file_descriptor
+
+        read_fd, write_fd = os.pipe()
+        try:
+            output = PipeBackedBytesIO(write_fd)
+            with unittest.mock.patch.object(
+                os,
+                "copy_file_range",
+                side_effect=AssertionError("must not use kernel copy for a pipe"),
+                create=True,
+            ):
+                tensor.tofile(output)
+            self.assertEqual(output.getvalue(), self.data.tobytes())
+        finally:
+            os.close(read_fd)
+            os.close(write_fd)
 
     def test_tofile_empty_tensor(self):
         """Test ExternalTensor.tofile() with empty tensor."""
@@ -3288,6 +3660,58 @@ class GraphContainersTest(unittest.TestCase):
         self.assertTrue(initializers[0].is_initializer())
         self.assertEqual(initializers[0].graph, self.graph)
 
+    def test_tensors_yields_const_values(self):
+        self.graph.initializers.add(self.value3)
+        other = _core.Value(name="initializer2", const_value=ir.tensor([4, 5]))
+        self.graph.initializers.add(other)
+
+        tensors = list(self.graph.initializers.tensors())
+        self.assertEqual(len(tensors), 2)
+        self.assertIs(tensors[0], self.value3.const_value)
+        self.assertIs(tensors[1], other.const_value)
+
+    def test_tensor_items_yields_name_tensor_pairs(self):
+        self.graph.initializers.add(self.value3)
+
+        items = list(self.graph.initializers.tensor_items())
+        self.assertEqual(len(items), 1)
+        name, tensor = items[0]
+        self.assertEqual(name, "initializer1")
+        self.assertIs(tensor, self.value3.const_value)
+
+    def test_tensors_raises_when_const_value_missing(self):
+        pending = _core.Value(name="pending")  # no const_value
+        self.graph.initializers.add(pending)
+
+        with self.assertRaisesRegex(ValueError, "no const_value"):
+            list(self.graph.initializers.tensors())
+        with self.assertRaisesRegex(ValueError, "no const_value"):
+            list(self.graph.initializers.tensor_items())
+
+    def test_get_tensor_returns_const_value(self):
+        self.graph.initializers.add(self.value3)
+        self.assertIs(
+            self.graph.initializers.get_tensor("initializer1"),
+            self.value3.const_value,
+        )
+
+    def test_get_tensor_returns_default_when_missing(self):
+        self.assertIsNone(self.graph.initializers.get_tensor("non_existent"))
+        sentinel = object()
+        self.assertIs(
+            self.graph.initializers.get_tensor("non_existent", sentinel),
+            sentinel,
+        )
+
+    def test_get_tensor_returns_default_when_const_value_missing(self):
+        pending = _core.Value(name="pending")  # no const_value
+        self.graph.initializers.add(pending)
+        sentinel = object()
+        # get_tensor returns default for missing const_value (unlike
+        # tensors() / tensor_items() which raise).
+        self.assertIs(self.graph.initializers.get_tensor("pending", sentinel), sentinel)
+        self.assertIsNone(self.graph.initializers.get_tensor("pending"))
+
     def test_contains_initializer(self):
         self.graph.initializers["initializer1"] = self.value3
         self.assertIn("initializer1", self.graph.initializers)
@@ -3422,6 +3846,62 @@ class TypeTest(unittest.TestCase):
         self.assertEqual(type_, type_)
         # Equal even if deep-copied
         self.assertEqual(type_, copy.deepcopy(type_))
+
+
+class OpaqueTypeTest(unittest.TestCase):
+    def test_init(self):
+        type_ = ir.OpaqueType()
+        self.assertIsNone(type_.domain)
+        self.assertIsNone(type_.name)
+        self.assertIsNone(type_.denotation)
+        self.assertIsNone(type_.dtype)
+        self.assertIsNone(type_.elem_type)
+        self.assertIsInstance(type_, ir.TypeProtocol)
+
+    def test_repr(self):
+        type_ = ir.OpaqueType("com.example", "Handle", denotation="handle")
+        self.assertEqual(repr(type_), "Opaque(domain='com.example', name='Handle')")
+        self.assertEqual(type_.denotation, "handle")
+
+    def test_equality_and_hash(self):
+        type_ = ir.OpaqueType("com.example", "Handle")
+        equal = ir.OpaqueType("com.example", "Handle", denotation="handle")
+        self.assertEqual(type_, equal)
+        self.assertEqual(hash(type_), hash(equal))
+        self.assertIn(copy.deepcopy(type_), {type_})
+        for other in (
+            ir.OpaqueType("other", "Handle"),
+            ir.OpaqueType("com.example", "Other"),
+            ir.OpaqueType(),
+            ir.TensorType(ir.DataType.UNDEFINED),
+            object(),
+        ):
+            with self.subTest(other=other):
+                self.assertNotEqual(type_, other)
+        self.assertNotEqual(ir.OpaqueType(), ir.OpaqueType("", ""))
+
+    def test_mutation(self):
+        type_ = ir.OpaqueType()
+        type_.domain = "com.example"
+        type_.name = "Handle"
+        type_.denotation = "handle"
+        self.assertEqual(type_, ir.OpaqueType("com.example", "Handle"))
+        self.assertEqual(type_.denotation, "handle")
+
+    def test_value_dtype(self):
+        for type_ in (
+            ir.OpaqueType(),
+            ir.SequenceType(ir.OpaqueType()),
+            ir.OptionalType(ir.SequenceType(ir.OpaqueType())),
+        ):
+            with self.subTest(type_=type_):
+                value = ir.Value(name="handle", type=type_)
+                self.assertIsNone(value.dtype)
+                self.assertIn("Opaque", str(value))
+                with self.assertRaisesRegex(TypeError, "do not have a tensor data type"):
+                    value.dtype = ir.DataType.FLOAT
+                self.assertIs(value.type, type_)
+                self.assertIsNone(value.dtype)
 
 
 class AttrTest(unittest.TestCase):
@@ -3585,7 +4065,36 @@ class LazyTensorTest(unittest.TestCase):
 
 
 class PackedTensorTest(unittest.TestCase):
-    """Test the PackedTensor class for 4-bit data types."""
+    """Test the PackedTensor class for sub-byte data types."""
+
+    @parameterized.parameterized.expand(
+        [
+            ("FLOAT6E2M3", ir.DataType.FLOAT6E2M3, ml_dtypes.float6_e2m3fn),
+            ("FLOAT6E3M2", ir.DataType.FLOAT6E3M2, ml_dtypes.float6_e3m2fn),
+        ]
+    )
+    def test_float6_round_trip(self, _: str, dtype: ir.DataType, np_dtype):
+        expected = np.array([1, 2, 3, 4, 5], dtype=np.uint8).view(np_dtype)
+        packed = _type_casting.pack_6bit(expected)
+        tensor = _core.PackedTensor(packed, dtype=dtype, shape=expected.shape)
+        self.assertEqual(tensor.nbytes, 4)
+        np.testing.assert_array_equal(tensor.numpy().view(np.uint8), expected.view(np.uint8))
+
+    def test_float6_rejects_nonzero_padding_bits_for_all_byte_outputs(self):
+        tensor = _core.PackedTensor(
+            np.array([0x40], dtype=np.uint8),
+            dtype=ir.DataType.FLOAT6E2M3,
+            shape=[1],
+        )
+        with self.assertRaisesRegex(ValueError, "nonzero padding bits"):
+            tensor.tobytes()
+        with self.assertRaises(ir.serde.SerdeError):
+            ir.serde.serialize_tensor(tensor)
+        with (
+            tempfile.TemporaryFile() as file,
+            self.assertRaisesRegex(ValueError, "nonzero padding bits"),
+        ):
+            tensor.tofile(file)
 
     @parameterized.parameterized.expand(
         [
@@ -3614,26 +4123,88 @@ class PackedTensorTest(unittest.TestCase):
             ("FLOAT4E2M1", ir.DataType.FLOAT4E2M1),
         ]
     )
-    def test_initialize_with_torch_tensor(self, _: str, dtype: ir.DataType):
-        packed_data = torch.tensor([424242], dtype=torch.uint32)
-        shape = _core.Shape([2, 4])
+    def test_initialize_with_packed_words(self, _: str, dtype: ir.DataType):
+        words = np.arange(6, dtype=np.uint32) * np.uint32(0x1020304)
+        for raw in (np.arange(6, dtype=np.uint8), words, words[::2], words[::-1], words[:0]):
+            packed_bytes = np.frombuffer(
+                raw.astype(raw.dtype.newbyteorder("<")).tobytes(), dtype=np.uint8
+            )
+            shape = _core.Shape([2, packed_bytes.size])
+            for packed_data in (raw, torch.from_numpy(raw.copy())):
+                with self.subTest(
+                    dtype=raw.dtype,
+                    shape=raw.shape,
+                    strides=raw.strides,
+                    backing=type(packed_data).__name__,
+                ):
+                    tensor = _core.PackedTensor(
+                        packed_data, dtype=dtype, shape=shape, name="test_packed"
+                    )
+                    self.assertEqual(tensor.dtype, dtype)
+                    self.assertEqual(tensor.shape, shape)
+                    self.assertEqual(tensor.name, "test_packed")
+                    self.assertIs(tensor.raw, packed_data)
+                    self.assertEqual(tensor.tobytes(), packed_bytes.tobytes())
+                    np.testing.assert_array_equal(tensor.numpy_packed(), packed_bytes)
+                    np.testing.assert_array_equal(
+                        tensor.numpy(),
+                        _type_casting.unpack_4bitx2(packed_bytes, shape.numpy()).view(
+                            dtype.numpy()
+                        ),
+                    )
 
-        tensor = _core.PackedTensor(packed_data, dtype=dtype, shape=shape, name="test_packed")
+    def test_rejects_non_1d_packed_buffer(self):
+        for shape in ((), (1, 1), (1, 1, 1)):
+            raw = np.zeros(shape, dtype=np.uint8)
+            for backing in (raw, torch.from_numpy(raw)):
+                with (
+                    self.subTest(shape=shape, backing=type(backing).__name__),
+                    self.assertRaisesRegex(ValueError, "Expected a 1D packed buffer"),
+                ):
+                    _core.PackedTensor(backing, dtype=ir.DataType.UINT4, shape=[2])
 
-        self.assertEqual(tensor.dtype, dtype)
-        self.assertEqual(tensor.shape, shape)
-        self.assertEqual(tensor.name, "test_packed")
-        self.assertIs(tensor.raw, packed_data)
-        self.assertEqual(tensor.tobytes(), packed_data.numpy(force=True).tobytes())
-        np.testing.assert_array_equal(
-            tensor.numpy_packed().flatten(), packed_data.numpy(force=True).view(np.uint8)
-        )
-        np.testing.assert_array_equal(
-            tensor.numpy(),
-            _type_casting.unpack_4bitx2(
-                packed_data.numpy(force=True).view(np.uint8), dims=[2, 4]
-            ).view(dtype.numpy()),
-        )
+    def test_rejects_unsupported_packed_buffer_dtype(self):
+        for dtype in (np.int8, np.uint16, np.int32, np.uint64, np.float32):
+            raw = np.zeros(1, dtype=dtype)
+            shape = [2 * raw.nbytes]
+            with (
+                self.subTest(dtype=dtype, backing="NumPy"),
+                self.assertRaisesRegex(TypeError, "native-endian uint8 or uint32"),
+            ):
+                _core.PackedTensor(raw, dtype=ir.DataType.UINT4, shape=shape)
+            with self.subTest(dtype=dtype, backing="PyTorch"):
+                tensor = _core.PackedTensor(
+                    torch.from_numpy(raw), dtype=ir.DataType.UINT4, shape=shape
+                )
+                with self.assertRaisesRegex(TypeError, "native-endian uint8 or uint32"):
+                    tensor.numpy_packed()
+        raw = np.zeros(1, dtype=np.dtype(np.uint32).newbyteorder("S"))
+        with self.assertRaisesRegex(TypeError, "native-endian uint8 or uint32"):
+            _core.PackedTensor(raw, dtype=ir.DataType.UINT4, shape=[8])
+
+    def test_validates_backing_after_array_conversion(self):
+        class ArrayWithoutMetadata:
+            def __init__(self, array):
+                self.array = array
+
+            def __array__(self, dtype=None, copy=None):
+                return self.array
+
+        for raw, error, message in (
+            (np.zeros((1, 1), dtype=np.uint8), ValueError, "Expected a 1D packed buffer"),
+            (np.zeros(1, dtype=np.int8), TypeError, "native-endian uint8 or uint32"),
+            (
+                np.zeros(2, dtype=np.uint8),
+                ValueError,
+                "Expected the packed array to be 1 bytes",
+            ),
+        ):
+            with self.subTest(shape=raw.shape, dtype=raw.dtype):
+                tensor = _core.PackedTensor(
+                    ArrayWithoutMetadata(raw), dtype=ir.DataType.UINT4, shape=[2]
+                )
+                with self.assertRaisesRegex(error, message):
+                    tensor.numpy_packed()
 
     @parameterized.parameterized.expand(
         [
@@ -3679,7 +4250,7 @@ class PackedTensorTest(unittest.TestCase):
             _core.PackedTensor(array, dtype=ir.DataType.FLOAT, shape=shape)
 
         self.assertIn(
-            "PackedTensor only supports INT2, UINT2, INT4, UINT4, FLOAT4E2M1",
+            "PackedTensor only supports sub-byte data types",
             str(cm.exception),
         )
 
@@ -3690,6 +4261,22 @@ class PackedTensorTest(unittest.TestCase):
 
     @parameterized.parameterized.expand(
         [
+            ("INT2", ir.DataType.INT2, ml_dtypes.int2, [-2, -1, 0, 1], [0x4E]),
+            ("UINT2", ir.DataType.UINT2, ml_dtypes.uint2, [0, 1, 2, 3], [0xE4]),
+            (
+                "FLOAT6E2M3",
+                ir.DataType.FLOAT6E2M3,
+                ml_dtypes.float6_e2m3fn,
+                [0, 1, 2, 3],
+                [0, 2, 81],
+            ),
+            (
+                "FLOAT6E3M2",
+                ir.DataType.FLOAT6E3M2,
+                ml_dtypes.float6_e3m2fn,
+                [0, 1, 2, 3],
+                [0, 3, 73],
+            ),
             ("INT4", ir.DataType.INT4, ml_dtypes.int4, [-8, -1, 0, 1], [0xF8, 0x10]),
             ("UINT4", ir.DataType.UINT4, ml_dtypes.uint4, [0, 1, 2, 7], [0x10, 0x72]),
             (
@@ -3704,17 +4291,16 @@ class PackedTensorTest(unittest.TestCase):
     def test_numpy_returns_unpacked_data_for_all_types(
         self, _: str, dtype: ir.DataType, np_dtype, values, packed_bytes
     ):
-        """Test that numpy() returns unpacked data for all 4-bit types."""
-        values_array = np.array(values, dtype=np_dtype)
+        """Unpack 1D storage into the logical tensor shape."""
+        values_array = np.tile(np.array(values, dtype=np_dtype), (2, 1))
 
         if packed_bytes is not None:
-            # Use pre-computed packed bytes for INT4 and UINT4
-            packed_data = np.array(packed_bytes, dtype=np.uint8)
+            packed_data = np.tile(np.array(packed_bytes, dtype=np.uint8), 2)
         else:
             # Use type casting for FLOAT4E2M1
             packed_data = _type_casting.pack_4bitx2(values_array)
 
-        shape = _core.Shape([len(values)])
+        shape = _core.Shape(values_array.shape)
         tensor = _core.PackedTensor(packed_data, dtype=dtype, shape=shape)
         result = tensor.numpy()
 
@@ -4049,6 +4635,33 @@ class StringTensorTest(unittest.TestCase):
         data = np.array([b"ABC"])
         tensor = _core.StringTensor(data)
         self.assertEqual(tensor.nbytes, 3)
+
+    def test_numpy_keeps_trailing_nul_bytes(self):
+        tensor = _core.StringTensor([b"a\x00", b"\x00", b"b"], shape=_core.Shape([3]))
+        self.assertEqual(tensor.numpy().tolist(), [b"a\x00", b"\x00", b"b"])
+
+    @parameterized.parameterized.expand([(0,), (0, 2), (2, 0)])
+    def test_numpy_empty(self, *shape):
+        tensor = _core.StringTensor([], shape=_core.Shape(shape))
+        array = tensor.numpy()
+        self.assertEqual(array.shape, shape)
+        self.assertEqual(array.dtype, object)
+
+    @parameterized.parameterized.expand(
+        [
+            ("scalar", [b"\xff\x00"], ()),
+            ("matrix", [b"", b"\x00", b"a\x00b", b"a\x00", b"\xff", b"\xc3\xa9"], (2, 3)),
+        ]
+    )
+    def test_numpy_preserves_raw_bytes(self, _, data, shape):
+        for backing in (data, np.array(data, dtype=object).reshape(shape)):
+            with self.subTest(backing=type(backing)):
+                tensor = _core.StringTensor(backing, shape=_core.Shape(shape))
+                array = tensor.numpy()
+                self.assertEqual(array.shape, shape)
+                self.assertEqual(array.dtype, object)
+                self.assertEqual(array.flatten().tolist(), data)
+                self.assertEqual(np.asarray(tensor).flatten().tolist(), data)
 
 
 class GraphCloneTest(unittest.TestCase):

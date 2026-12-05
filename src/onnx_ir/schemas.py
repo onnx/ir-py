@@ -14,7 +14,7 @@ import functools
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
-import onnx  # noqa: TID251
+import onnx  # ruff: ignore[banned-api]
 
 from onnx_ir import _core, _enums, _protocols, serde
 
@@ -95,6 +95,7 @@ class Parameter:
         return f"{self.name}: {type_str}"
 
     def has_default(self) -> bool:
+        """Return True if the parameter has a default value."""
         return self.default is not _EMPTY_DEFAULT
 
     def is_param(self) -> bool:
@@ -102,6 +103,7 @@ class Parameter:
         return True
 
     def is_attribute(self) -> bool:
+        """Return False because this is an input/output parameter."""
         return False
 
 
@@ -121,9 +123,11 @@ class AttributeParameter:
         return f"{self.name}: {type_str}"
 
     def has_default(self) -> bool:
+        """Return True if the attribute parameter has a default value."""
         return self.default is not None
 
     def is_param(self) -> bool:
+        """Return False because this parameter models an attribute."""
         return False
 
     def is_attribute(self) -> bool:
@@ -133,10 +137,11 @@ class AttributeParameter:
 
 def _get_type_from_str(
     type_str: str,
-) -> _core.TensorType | _core.SequenceType | _core.OptionalType:
+) -> _protocols.TypeProtocol:
     """Convert a type_str from ONNX OpSchema to _protocols.TypeProtocol.
 
-    A type str has the form of "tensor(float)" or composite type like "seq(tensor(float))".
+    A type str has the form of "tensor(float)", "opaque(domain,name)", or a
+    composite type like "seq(tensor(float))".
     """
     # Split the type_str into sequence types and dtypes
     # 1. Remove the ending ")"
@@ -144,15 +149,22 @@ def _get_type_from_str(
     # 2. Split the type_str by "("
     type_parts = stripped.split("(")
 
-    # Convert the dtype to _enums.DataType
-    dtype = _enums.DataType[type_parts[-1].upper()]
-
-    # Create a place holder type first
-    type_: _protocols.TypeProtocol = _core.TensorType(_enums.DataType.UNDEFINED)
+    type_: _protocols.TypeProtocol
+    dtype = None
+    if len(type_parts) >= 2 and type_parts[-2] == "opaque":
+        domain, separator, name = type_parts[-1].partition(",")
+        if not separator:
+            domain, name = "", domain
+        type_ = _core.OpaqueType(domain=domain or None, name=name or None)
+        wrappers = type_parts[:-2]
+    else:
+        dtype = _enums.DataType[type_parts[-1].upper()]
+        type_ = _core.TensorType(_enums.DataType.UNDEFINED)
+        wrappers = type_parts[:-1]
 
     # Construct the type
-    for type_part in reversed(type_parts[:-1]):
-        if type_part == "tensor":
+    for type_part in reversed(wrappers):
+        if type_part == "tensor" and dtype is not None:
             type_ = _core.TensorType(dtype)
         elif type_part == "seq":
             type_ = _core.SequenceType(type_)
@@ -160,7 +172,7 @@ def _get_type_from_str(
             type_ = _core.OptionalType(type_)
         else:
             raise ValueError(f"Unknown type part: '{type_part}' in type '{type_str}'")
-    return type_  # type: ignore[return-value]
+    return type_
 
 
 def _convert_formal_parameter(
@@ -227,6 +239,7 @@ class OpSignature:
         name: str,
         default: Parameter | AttributeParameter | None = None,
     ) -> Parameter | AttributeParameter | None:
+        """Return a parameter by name, or ``default`` when missing."""
         return self.params_map.get(name, default)
 
     def __contains__(self, name: str) -> bool:
@@ -253,12 +266,12 @@ class OpSignature:
 
     @property
     def inputs(self) -> Sequence[Parameter]:
-        """Returns the input parameters."""
+        """The input parameters."""
         return [param for param in self.params if isinstance(param, Parameter)]
 
     @property
     def attributes(self) -> Sequence[AttributeParameter]:
-        """Returns the attribute parameters."""
+        """The attribute parameters."""
         return [param for param in self.params if isinstance(param, AttributeParameter)]
 
     @classmethod

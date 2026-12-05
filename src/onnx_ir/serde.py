@@ -28,7 +28,9 @@ __all__ = [
     "deserialize_graph",
     "deserialize_metadata_props",
     "deserialize_model",
+    "deserialize_model_configuration",
     "deserialize_node",
+    "deserialize_node_device_configuration",
     "deserialize_opset_import",
     "deserialize_tensor",
     "deserialize_tensor_shape",
@@ -47,8 +49,10 @@ __all__ = [
     "serialize_graph",
     "serialize_model_into",
     "serialize_model",
+    "serialize_model_configuration",
     "serialize_node_into",
     "serialize_node",
+    "serialize_node_device_configuration",
     "serialize_shape_into",
     "serialize_reference_attribute_into",
     "serialize_reference_attribute",
@@ -62,16 +66,17 @@ __all__ = [
 ]
 
 import collections
+import dataclasses
 import logging
 import os
-from collections.abc import Iterable, Mapping, Sequence
-from typing import Any, Callable
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Any
 
 import numpy as np
-import onnx  # noqa: TID251
-import onnx.external_data_helper  # noqa: TID251
+import onnx  # ruff: ignore[banned-api]
+import onnx.external_data_helper  # ruff: ignore[banned-api]
 
-from onnx_ir import _convenience, _core, _enums, _protocols, _type_casting
+from onnx_ir import _convenience, _core, _enums, _multi_device, _protocols, _type_casting
 
 if typing.TYPE_CHECKING:
     import google.protobuf.internal.containers as proto_containers
@@ -82,6 +87,7 @@ _PLEASE_CONTRIBUTE = "Please contribute by creating a PR at https://github.com/o
 _FUNCTION_VALUE_INFO_SUPPORTED_VERSION = (
     10  # ONNX IR version where value info in functions was introduced
 )
+_MULTI_DEVICE_SUPPORTED_VERSION = 11
 _QUANT_PARAMETER_TENSOR_NAMES_FIELD = "quant_parameter_tensor_names"
 _T = typing.TypeVar("_T", bound=Callable[..., Any])
 
@@ -289,7 +295,9 @@ def to_proto(ir_object: object) -> object:
         assert ir_object.is_ref()
         return serialize_reference_attribute(ir_object)
     if isinstance(ir_object, _protocols.TypeProtocol):
-        return serialize_type_into(onnx.TypeProto(), ir_object)
+        type_proto = onnx.TypeProto()
+        serialize_type_into(type_proto, ir_object)
+        return type_proto
     if isinstance(ir_object, _protocols.GraphViewProtocol):
         return serialize_graph(ir_object)
     if isinstance(ir_object, _protocols.FunctionProtocol):
@@ -345,7 +353,26 @@ class TensorProtoTensor(_core.TensorBase):  # pylint: disable=too-many-ancestors
 
     def __array__(self, dtype: Any = None) -> np.ndarray:
         """Return the tensor as a numpy array, compatible with np.array."""
+        if dtype is None:
+            # NumPy < 2.3 treats ndarray.__array__(None) as a float64 request
+            return self.numpy()
         return self.numpy().__array__(dtype)
+
+    def _validate_float6_data(self) -> None:
+        """Validate that FLOAT6 data uses a canonical ONNX representation."""
+        if self.dtype not in {
+            _enums.DataType.FLOAT6E2M3,
+            _enums.DataType.FLOAT6E3M2,
+        }:
+            return
+        if self._proto.HasField("raw_data"):
+            _type_casting._validate_packed_6bit(  # pylint: disable=protected-access
+                np.frombuffer(self._proto.raw_data, dtype=np.uint8), self._proto.dims
+            )
+        elif self._proto.int32_data:
+            _type_casting._validate_6bit_values(  # pylint: disable=protected-access
+                np.asarray(self._proto.int32_data, dtype=np.int32)
+            )
 
     def __dlpack__(self, *, stream: Any = None) -> Any:
         return self.numpy().__dlpack__(stream=stream)
@@ -366,12 +393,16 @@ class TensorProtoTensor(_core.TensorBase):  # pylint: disable=too-many-ancestors
         package are used. The values can be reinterpreted as bit representations
         using the ``.view()`` method.
 
-        When the data type is a string, this method returns a numpy array
-        of bytes instead of a numpy array of strings, to follow the ONNX
-        specification.
+        When the data type is a string, this method returns an object array
+        of bytes, without decoding or stripping trailing NUL bytes. Empty string
+        tensors also use object dtype and retain their shape.
 
         External tensors are not supported by this class. Use
         :class:`onnx_ir.ExternalTensor` instead.
+
+        .. versionchanged:: 1.2.0
+            ``STRING`` tensors return ``dtype=object`` arrays of raw ``bytes``
+            instead of fixed-width ``numpy.bytes_`` arrays.
 
         Raises:
             ValueError: If the data type is UNDEFINED.
@@ -395,11 +426,15 @@ class TensorProtoTensor(_core.TensorBase):  # pylint: disable=too-many-ancestors
                 return _type_casting.unpack_2bitx4(
                     np.frombuffer(self._proto.raw_data, dtype=np.uint8), shape
                 ).view(dtype.numpy())
+            if dtype.bitwidth == 6:
+                return _type_casting.unpack_6bit(
+                    np.frombuffer(self._proto.raw_data, dtype=np.uint8), shape
+                ).view(dtype.numpy())
             return np.frombuffer(
                 self._proto.raw_data, dtype=dtype.numpy().newbyteorder("<")
             ).reshape(shape)
         if dtype == _enums.DataType.STRING:
-            return np.array(self._proto.string_data).reshape(shape)
+            return np.array(self._proto.string_data, dtype=object).reshape(shape)
         if self._proto.int32_data:
             assert dtype in {
                 _enums.DataType.BFLOAT16,
@@ -420,6 +455,8 @@ class TensorProtoTensor(_core.TensorBase):  # pylint: disable=too-many-ancestors
                 _enums.DataType.UINT2,
                 _enums.DataType.UINT4,
                 _enums.DataType.UINT8,
+                _enums.DataType.FLOAT6E2M3,
+                _enums.DataType.FLOAT6E3M2,
             }, f"Unsupported dtype {dtype} for int32_data"
             array = np.array(self._proto.int32_data, dtype=_little_endian_dtype(np.int32))
             if dtype.bitwidth == 32:
@@ -433,6 +470,11 @@ class TensorProtoTensor(_core.TensorBase):  # pylint: disable=too-many-ancestors
                 return _type_casting.unpack_4bitx2(array.astype(np.uint8), shape).view(
                     dtype.numpy()
                 )
+            if dtype.bitwidth == 6:
+                _type_casting._validate_6bit_values(  # pylint: disable=protected-access
+                    array
+                )
+                return array.astype(np.uint8).view(dtype.numpy()).reshape(shape)
             if dtype.bitwidth == 2:
                 return _type_casting.unpack_2bitx4(array.astype(np.uint8), shape).view(
                     dtype.numpy()
@@ -495,6 +537,7 @@ class TensorProtoTensor(_core.TensorBase):  # pylint: disable=too-many-ancestors
             raise ValueError("Cannot convert UNDEFINED tensor to bytes.")
 
         if self._proto.HasField("raw_data"):
+            self._validate_float6_data()
             return self._proto.raw_data
         if self._proto.float_data:
             return np.array(
@@ -527,6 +570,14 @@ class TensorProtoTensor(_core.TensorBase):  # pylint: disable=too-many-ancestors
                 # uint2, uint4, int2 and int4 values are already packed, even when stored as int32
                 # so we don't need to pack them again
                 return array.astype(_little_endian_dtype(np.uint8)).tobytes()
+            if self.dtype in {
+                _enums.DataType.FLOAT6E2M3,
+                _enums.DataType.FLOAT6E3M2,
+            }:
+                _type_casting._validate_6bit_values(  # pylint: disable=protected-access
+                    array
+                )
+                return _type_casting.pack_6bit(array.astype(np.uint8)).tobytes()
             assert self.dtype == _enums.DataType.INT32
             return array.tobytes()
         if self._proto.int64_data:
@@ -616,6 +667,12 @@ def deserialize_model(proto: onnx.ModelProto) -> _core.Model:
     for func in proto.functions:
         functions.append(deserialize_function(func))
 
+    device_configurations: tuple[_multi_device.ModelConfiguration, ...] = ()
+    if hasattr(proto, "configuration") and proto.configuration:
+        device_configurations = tuple(
+            deserialize_model_configuration(configuration)
+            for configuration in proto.configuration
+        )
     model = _core.Model(
         graph,
         ir_version=proto.ir_version,
@@ -626,6 +683,7 @@ def deserialize_model(proto: onnx.ModelProto) -> _core.Model:
         doc_string=_get_field(proto, "doc_string"),
         functions=functions,
         metadata_props=deserialize_metadata_props(proto.metadata_props),
+        device_configurations=device_configurations,
     )
 
     # Handle experimental value info for functions created by the dynamo exporter in IR version 9
@@ -634,7 +692,51 @@ def deserialize_model(proto: onnx.ModelProto) -> _core.Model:
             model.functions, proto.graph.value_info
         )
 
+    # Resolve node configuration_id placeholders to the real model configuration objects
+    _resolve_node_device_configurations(model)
+
     return model
+
+
+def _resolve_node_device_configurations(model: _core.Model) -> None:
+    """Replace placeholder node configurations with the real model configuration.
+
+    During node deserialization the ``configuration_id`` string is captured as a
+    placeholder :class:`~onnx_ir._multi_device.ModelConfiguration`. Once the model's
+    configurations are known, swap any placeholder whose name matches a real
+    configuration for that object. Unmatched (dangling) references keep their
+    placeholder so the ``configuration_id`` still round-trips.
+    """
+    known_configs = {config.name: config for config in model.device_configurations}
+    if not known_configs:
+        return
+
+    nodes: list[_core.Node] = list(model.graph.all_nodes())
+    for func in model.functions.values():
+        nodes.extend(func.all_nodes())
+
+    for node in nodes:
+        device_configurations = node.device_configurations
+        if not device_configurations:
+            continue
+        resolved = []
+        changed = False
+        for config in device_configurations:
+            if (
+                config.configuration is not None
+                and config.configuration.name in known_configs
+                and config.configuration is not known_configs[config.configuration.name]
+            ):
+                resolved.append(
+                    dataclasses.replace(
+                        config, configuration=known_configs[config.configuration.name]
+                    )
+                )
+                changed = True
+            else:
+                resolved.append(config)
+        if changed:
+            node.device_configurations = tuple(resolved)
 
 
 def _deserialized_experimental_value_info_for_function_ir9(
@@ -761,7 +863,8 @@ def _deserialize_graph(
                 None,
                 index=None,
                 name=initializer_name,
-                # Include shape and type even if the shape or type is not provided as ValueInfoProto.
+                # Include shape and type for all initializers (both top-level and nested graphs)
+                # even if the shape or type is not provided as ValueInfoProto.
                 # Users expect initialized values to have shape and type information.
                 type=_core.TensorType(tensor.dtype),
                 shape=tensor.shape,  # type: ignore[arg-type]
@@ -1057,6 +1160,12 @@ def deserialize_type_proto_for_type(
         if nested_type is None:
             raise ValueError(f"SequenceType must have elem_type set: {proto}")
         return _core.OptionalType(nested_type, denotation=denotation)
+    if proto.WhichOneof("value") == "opaque_type":
+        return _core.OpaqueType(
+            domain=_get_field(proto.opaque_type, "domain"),
+            name=_get_field(proto.opaque_type, "name"),
+            denotation=denotation,
+        )
     if proto.HasField("map_type"):
         # TODO(justinchuby): Do we need to support map types?
         raise NotImplementedError(f"Map types are not supported yet. {_PLEASE_CONTRIBUTE}")
@@ -1328,7 +1437,18 @@ def _deserialize_node(
         )
         value = current_scope[output_name]
         node_outputs.append(value)
-    return _core.Node(
+    device_configurations: tuple[_multi_device.NodeDeviceConfiguration, ...] = ()
+    if hasattr(proto, "device_configurations") and proto.device_configurations:
+        # Merge all scopes so sharding references resolve to the value object,
+        # with inner scopes shadowing outer ones (same precedence as inputs).
+        merged_values: dict[str, _core.Value] = {}
+        for values in scoped_values:
+            merged_values.update(values)
+        device_configurations = tuple(
+            deserialize_node_device_configuration(device_configuration, values=merged_values)
+            for device_configuration in proto.device_configurations
+        )
+    node = _core.Node(
         proto.domain,
         proto.op_type,
         node_inputs,
@@ -1338,6 +1458,118 @@ def _deserialize_node(
         name=proto.name,
         doc_string=_get_field(proto, "doc_string"),
         metadata_props=deserialize_metadata_props(proto.metadata_props),
+        device_configurations=device_configurations,
+    )
+    return node
+
+
+# Multi-device configuration deserialization
+
+
+def deserialize_model_configuration(
+    proto: onnx.DeviceConfigurationProto,
+) -> _multi_device.ModelConfiguration:
+    return _multi_device.ModelConfiguration(
+        name=proto.name,
+        num_devices=proto.num_devices,
+        device_names=tuple(proto.device),
+    )
+
+
+def _resolve_sharded_value(
+    tensor_name: str, values: Mapping[str, _core.Value]
+) -> _core.Value | None:
+    """Resolve a proto ``tensor_name`` to a :class:`~onnx_ir.Value`.
+
+    When the name is not present in ``values`` a placeholder value carrying the
+    name is created so the reference round-trips losslessly. This mirrors how
+    missing node inputs are handled during deserialization.
+    """
+    if not tensor_name:
+        return None
+    value = values.get(tensor_name)
+    if value is None:
+        logger.warning(
+            "ShardingSpec references tensor '%s' which is not found in the current "
+            "scope. Creating a placeholder value.",
+            tensor_name,
+        )
+        value = _core.Value(name=tensor_name)
+    return value
+
+
+def _deserialize_simple_sharded_dim(
+    proto: onnx.SimpleShardedDimProto,
+) -> _multi_device.SimpleShardedDim:
+    if proto.HasField("dim_value"):
+        dim: int | _core.SymbolicDim = proto.dim_value
+    elif proto.HasField("dim_param"):
+        dim = _core.SymbolicDim(proto.dim_param)
+    else:
+        # Unspecified size round-trips as SymbolicDim(None), not None.
+        dim = _core.SymbolicDim(None)
+    return _multi_device.SimpleShardedDim(
+        dim=dim,
+        num_shards=proto.num_shards,
+    )
+
+
+def _deserialize_sharded_dim(proto: onnx.ShardedDimProto) -> _multi_device.ShardedDim:
+    return _multi_device.ShardedDim(
+        axis=proto.axis,
+        simple_shardings=tuple(
+            _deserialize_simple_sharded_dim(simple_sharding)
+            for simple_sharding in proto.simple_sharding
+        ),
+    )
+
+
+def _deserialize_sharding_spec(
+    proto: onnx.ShardingSpecProto, values: Mapping[str, _core.Value]
+) -> _multi_device.ShardingSpec:
+    return _multi_device.ShardingSpec(
+        value=_resolve_sharded_value(proto.tensor_name, values),
+        device=tuple(proto.device),
+        index_to_device_group_map=tuple(
+            _multi_device.IndexToDeviceGroupMapEntry(key=entry.key, value=tuple(entry.value))
+            for entry in proto.index_to_device_group_map
+        ),
+        sharded_dims=tuple(_deserialize_sharded_dim(dim) for dim in proto.sharded_dim),
+    )
+
+
+def deserialize_node_device_configuration(
+    proto: onnx.NodeDeviceConfigurationProto,
+    values: Mapping[str, _core.Value] | None = None,
+) -> _multi_device.NodeDeviceConfiguration:
+    """Deserialize a node device configuration.
+
+    Args:
+        proto: The proto to deserialize.
+        values: Mapping from value name to :class:`~onnx_ir.Value` used to
+            resolve ``tensor_name`` references. When ``None`` all references
+            resolve to freshly created placeholder values.
+
+    Note:
+        ``configuration`` is resolved to a *placeholder*
+        :class:`~onnx_ir.ModelConfiguration` carrying the ``configuration_id``.
+        The placeholder is replaced by the real model configuration object by a
+        post-pass once the model is fully built (see :func:`deserialize_model`).
+    """
+    if values is None:
+        values = {}
+    configuration: _multi_device.ModelConfiguration | None = None
+    if proto.configuration_id:
+        configuration = _multi_device.ModelConfiguration(
+            name=proto.configuration_id, num_devices=0
+        )
+    pipeline_stage = proto.pipeline_stage if proto.HasField("pipeline_stage") else None
+    return _multi_device.NodeDeviceConfiguration(
+        configuration=configuration,
+        sharding_specs=tuple(
+            _deserialize_sharding_spec(spec, values) for spec in proto.sharding_spec
+        ),
+        pipeline_stage=pipeline_stage,
     )
 
 
@@ -1381,7 +1613,8 @@ def serialize_model_into(
     _serialize_opset_imports_into(model_proto.opset_import, from_.opset_imports)
     if from_.metadata_props:
         _serialize_metadata_props_into(model_proto.metadata_props, from_.metadata_props)
-    serialize_graph_into(model_proto.graph, from_.graph)
+    _serialize_device_configurations_into(model_proto, from_)
+    serialize_graph_into(model_proto.graph, from_.graph, model_ir_version=from_.ir_version)
 
     create_value_info_in_functions = from_.ir_version >= _FUNCTION_VALUE_INFO_SUPPORTED_VERSION
     for func in from_.functions.values():
@@ -1389,11 +1622,127 @@ def serialize_model_into(
             model_proto.functions.add(),
             from_=func,
             create_value_info=create_value_info_in_functions,
+            model_ir_version=from_.ir_version,
         )
         if not create_value_info_in_functions:
             # Create them in the main graph instead
             _serialize_experimental_value_info_for_function_ir9_into(model_proto.graph, func)
     return model_proto
+
+
+# Multi-device configuration serialization
+
+
+def serialize_model_configuration(
+    configuration: _multi_device.ModelConfiguration,
+) -> onnx.DeviceConfigurationProto:
+    proto = onnx.DeviceConfigurationProto()
+    proto.name = configuration.name
+    proto.num_devices = configuration.num_devices
+    proto.device.extend(configuration.device_names)
+    return proto
+
+
+def _serialize_simple_sharded_dim(
+    simple_sharding: _multi_device.SimpleShardedDim,
+) -> onnx.SimpleShardedDimProto:
+    proto = onnx.SimpleShardedDimProto()
+    if isinstance(simple_sharding.dim, int):
+        proto.dim_value = simple_sharding.dim
+    elif (
+        isinstance(simple_sharding.dim, _core.SymbolicDim)
+        and simple_sharding.dim.value is not None
+    ):
+        proto.dim_param = simple_sharding.dim.value
+    proto.num_shards = simple_sharding.num_shards
+    return proto
+
+
+def _serialize_sharded_dim(sharded_dim: _multi_device.ShardedDim) -> onnx.ShardedDimProto:
+    proto = onnx.ShardedDimProto()
+    proto.axis = sharded_dim.axis
+    for simple_sharding in sharded_dim.simple_shardings:
+        proto.simple_sharding.append(_serialize_simple_sharded_dim(simple_sharding))
+    return proto
+
+
+def _serialize_sharding_spec(
+    sharding_spec: _multi_device.ShardingSpec,
+) -> onnx.ShardingSpecProto:
+    proto = onnx.ShardingSpecProto()
+    # ``tensor_name`` MUST be present, so serialization fails closed rather than
+    # emitting a spec with no tensor.
+    if sharding_spec.value is None:
+        raise ValueError("Cannot serialize a ShardingSpec without a value.")
+    name = sharding_spec.value.name
+    if not name:
+        raise ValueError(
+            "Cannot serialize a ShardingSpec whose value has no name. "
+            f"Value: {sharding_spec.value!r}"
+        )
+    proto.tensor_name = name
+    proto.device.extend(sharding_spec.device)
+    for entry in sharding_spec.index_to_device_group_map:
+        map_entry = proto.index_to_device_group_map.add()
+        map_entry.key = entry.key
+        map_entry.value.extend(entry.value)
+    for sharded_dim in sharding_spec.sharded_dims:
+        proto.sharded_dim.append(_serialize_sharded_dim(sharded_dim))
+    return proto
+
+
+def serialize_node_device_configuration(
+    node_device_configuration: _multi_device.NodeDeviceConfiguration,
+) -> onnx.NodeDeviceConfigurationProto:
+    proto = onnx.NodeDeviceConfigurationProto()
+    # ``configuration_id`` MUST be present, so serialization fails closed rather
+    # than emitting a configuration with no id.
+    if node_device_configuration.configuration is None:
+        raise ValueError("Cannot serialize a NodeDeviceConfiguration without a configuration.")
+    name = node_device_configuration.configuration.name
+    if not name:
+        raise ValueError(
+            "Cannot serialize a NodeDeviceConfiguration whose configuration has "
+            f"no name. Configuration: {node_device_configuration.configuration!r}"
+        )
+    proto.configuration_id = name
+    for sharding_spec in node_device_configuration.sharding_specs:
+        proto.sharding_spec.append(_serialize_sharding_spec(sharding_spec))
+    if node_device_configuration.pipeline_stage is not None:
+        proto.pipeline_stage = node_device_configuration.pipeline_stage
+    return proto
+
+
+def _serialize_device_configurations_into(
+    model_proto: onnx.ModelProto, from_: _protocols.ModelProtocol
+) -> None:
+    device_configurations = getattr(from_, "device_configurations", ())
+    if not device_configurations:
+        return
+    for model_configuration in device_configurations:
+        if not isinstance(model_configuration, _multi_device.ModelConfiguration):
+            raise TypeError(f"Expected ModelConfiguration, got {type(model_configuration)}")
+    if model_proto.ir_version < _MULTI_DEVICE_SUPPORTED_VERSION:
+        logger.warning(
+            "Model has %d device configuration(s) but model.ir_version=%d does not "
+            "support the 'configuration' field (requires >= %d). They will not be "
+            "serialized.",
+            len(device_configurations),
+            model_proto.ir_version,
+            _MULTI_DEVICE_SUPPORTED_VERSION,
+        )
+        return
+    if not hasattr(model_proto, "configuration"):
+        logger.warning(
+            "Model has %d device configuration(s) but the target ModelProto does not "
+            "expose the 'configuration' field. They will not be serialized.",
+            len(device_configurations),
+        )
+        return
+    for model_configuration in device_configurations:
+        model_proto.configuration.add().CopyFrom(
+            serialize_model_configuration(model_configuration)
+        )
 
 
 def _should_create_value_info_for_value(value: _protocols.ValueProtocol) -> bool:
@@ -1546,7 +1895,7 @@ def serialize_graph(
 
 
 @_capture_errors(
-    lambda graph_proto, from_: (
+    lambda graph_proto, from_, model_ir_version=None: (
         f"name={from_.name}, doc_string={from_.doc_string}, "
         f"len(inputs)={len(from_.inputs)}, len(initializers)={len(from_.initializers)}, "
         f"len(nodes)={len(from_)}, len(outputs)={len(from_.outputs)}, metadata_props={from_.metadata_props}"
@@ -1555,6 +1904,8 @@ def serialize_graph(
 def serialize_graph_into(
     graph_proto: onnx.GraphProto,
     from_: _protocols.GraphProtocol | _protocols.GraphViewProtocol,
+    *,
+    model_ir_version: int | None = None,
 ) -> None:
     if from_.name:
         graph_proto.name = from_.name
@@ -1581,7 +1932,9 @@ def serialize_graph_into(
         value.const_value.name = value.name
         serialize_tensor_into(graph_proto.initializer.add(), from_=value.const_value)
     for node in from_:
-        serialize_node_into(graph_proto.node.add(), from_=node)
+        serialize_node_into(
+            graph_proto.node.add(), from_=node, model_ir_version=model_ir_version
+        )
         for node_output in node.outputs:
             if node_output.is_graph_output():
                 # No need to serialize info for these outputs because they are handled as graph outputs
@@ -1616,12 +1969,15 @@ def serialize_function(
     return function_proto
 
 
-@_capture_errors(lambda function_proto, from_, create_value_info: repr(from_))
+@_capture_errors(
+    lambda function_proto, from_, create_value_info, model_ir_version=None: repr(from_)
+)
 def serialize_function_into(
     function_proto: onnx.FunctionProto,
     from_: _protocols.FunctionProtocol,
     *,
     create_value_info: bool = True,
+    model_ir_version: int | None = None,
 ) -> None:
     """Serialize an IR function into a FunctionProto.
 
@@ -1630,6 +1986,8 @@ def serialize_function_into(
         from_: The function to serialize.
         create_value_info: Whether to create ValueInfoProto for nodes in the function. This is supported
             starting from ONNX IR version 10.
+        model_ir_version: The parent model's IR version, when known. Multi-device
+            node metadata is only serialized when this is ``>= 11``.
     """
     if from_.domain:
         function_proto.domain = from_.domain
@@ -1665,7 +2023,9 @@ def serialize_function_into(
         # No need to serialize value info for function outputs because they are
         # also node outputs
     for node in from_:
-        serialize_node_into(function_proto.node.add(), from_=node)
+        serialize_node_into(
+            function_proto.node.add(), from_=node, model_ir_version=model_ir_version
+        )
         # Record value info for outputs
         for node_output in node.outputs:
             if not _should_create_value_info_for_value(node_output):
@@ -1707,8 +2067,13 @@ def _remove_trailing_outputs(
     return []
 
 
-@_capture_errors(lambda node_proto, from_: repr(from_))
-def serialize_node_into(node_proto: onnx.NodeProto, from_: _protocols.NodeProtocol) -> None:
+@_capture_errors(lambda node_proto, from_, model_ir_version=None: repr(from_))
+def serialize_node_into(
+    node_proto: onnx.NodeProto,
+    from_: _protocols.NodeProtocol,
+    *,
+    model_ir_version: int | None = None,
+) -> None:
     node_proto.op_type = from_.op_type
     if from_.domain:
         # If the domain is "", we can assume the default domain and not set it
@@ -1736,6 +2101,46 @@ def serialize_node_into(node_proto: onnx.NodeProto, from_: _protocols.NodeProtoc
             serialize_attribute_into(node_proto.attribute.add(), from_=attr)  # type: ignore[arg-type]
         else:
             serialize_reference_attribute_into(node_proto.attribute.add(), from_=attr)  # type: ignore[arg-type]
+    _serialize_node_multi_device_into(node_proto, from_, model_ir_version=model_ir_version)
+
+
+def _serialize_node_multi_device_into(
+    node_proto: onnx.NodeProto,
+    from_: _protocols.NodeProtocol,
+    *,
+    model_ir_version: int | None = None,
+) -> None:
+    device_configurations = getattr(from_, "device_configurations", ())
+    if not device_configurations:
+        return
+    for node_device_configuration in device_configurations:
+        if not isinstance(node_device_configuration, _multi_device.NodeDeviceConfiguration):
+            raise TypeError(
+                f"Expected NodeDeviceConfiguration, got {type(node_device_configuration)}"
+            )
+    if model_ir_version is not None and model_ir_version < _MULTI_DEVICE_SUPPORTED_VERSION:
+        logger.warning(
+            "Node '%s' has %d device configuration(s) but model.ir_version=%d does "
+            "not support 'device_configurations' (requires >= %d). They will not be "
+            "serialized.",
+            getattr(from_, "name", None),
+            len(device_configurations),
+            model_ir_version,
+            _MULTI_DEVICE_SUPPORTED_VERSION,
+        )
+        return
+    if not hasattr(node_proto, "device_configurations"):
+        logger.warning(
+            "Node '%s' has %d device configuration(s) but the target NodeProto does "
+            "not expose the 'device_configurations' field. They will not be serialized.",
+            getattr(from_, "name", None),
+            len(device_configurations),
+        )
+        return
+    for node_device_configuration in device_configurations:
+        node_proto.device_configurations.add().CopyFrom(
+            serialize_node_device_configuration(node_device_configuration)
+        )
 
 
 def serialize_tensor(tensor: _protocols.TensorProtocol) -> onnx.TensorProto:
@@ -1757,6 +2162,8 @@ def serialize_tensor_into(
     tensor_proto: onnx.TensorProto, from_: _protocols.TensorProtocol
 ) -> None:
     if isinstance(from_, TensorProtoTensor):
+        # Validate before preserving the original representation verbatim.
+        from_._validate_float6_data()  # pylint: disable=protected-access
         # Directly copy from the tensor proto if it is available
         tensor_proto.CopyFrom(from_.raw)
         if from_.metadata_props:
@@ -1961,7 +2368,7 @@ def serialize_value_into(
 
 @_capture_errors(lambda type_proto, from_: repr(from_))
 def serialize_type_into(type_proto: onnx.TypeProto, from_: _protocols.TypeProtocol) -> None:
-    if from_.denotation:
+    if from_.denotation is not None:
         type_proto.denotation = from_.denotation
     if isinstance(from_, _core.TensorType):
         tensor_type_proto = type_proto.tensor_type
@@ -1975,6 +2382,14 @@ def serialize_type_into(type_proto: onnx.TypeProto, from_: _protocols.TypeProtoc
     elif isinstance(from_, _core.OptionalType):
         optional_type_proto = type_proto.optional_type
         serialize_type_into(optional_type_proto.elem_type, from_.elem_type)
+    elif isinstance(from_, _core.OpaqueType):
+        opaque_type_proto = type_proto.opaque_type
+        opaque_type_proto.Clear()
+        opaque_type_proto.SetInParent()
+        if from_.domain is not None:
+            opaque_type_proto.domain = from_.domain
+        if from_.name is not None:
+            opaque_type_proto.name = from_.name
     else:
         raise TypeError(f"Unsupported type: {from_}")
 
@@ -2005,7 +2420,7 @@ def serialize_shape_into(type_proto: onnx.TypeProto, from_: _protocols.ShapeProt
         )
         return
     tensor_type = getattr(type_proto, value_field)
-    while not isinstance(tensor_type.elem_type, int):
+    while value_field in ("sequence_type", "optional_type"):
         # Find the leaf type that has the shape field
         type_proto = tensor_type.elem_type
         value_field = type_proto.WhichOneof("value")
@@ -2017,6 +2432,8 @@ def serialize_shape_into(type_proto: onnx.TypeProto, from_: _protocols.ShapeProt
             )
             return
         tensor_type = getattr(type_proto, value_field)
+    if value_field not in ("tensor_type", "sparse_tensor_type"):
+        raise ValueError(f"Cannot serialize a tensor shape for {value_field}.")
     # When from is empty, we still need to set the shape field to an empty list by touching it
     tensor_type.shape.ClearField("dim")
     for i, dim in enumerate(from_):

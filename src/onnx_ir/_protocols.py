@@ -50,8 +50,11 @@ from typing import (
 from onnx_ir import _enums
 
 if typing.TYPE_CHECKING:
+    from typing import TypeAlias
+
     import numpy as np
-    from typing_extensions import TypeAlias
+
+    from onnx_ir._multi_device import ModelConfiguration, NodeDeviceConfiguration
 
 # An identifier that will uniquely identify an operator. E.g (domain, op_type, overload)
 OperatorIdentifier: TypeAlias = tuple[str, str, str]
@@ -107,8 +110,6 @@ class TensorProtocol(ArrayCompatible, DLPackCompatible, Protocol):
         dtype: The data type of the elements of the tensor. It is an :class:`ir.DataType` enum.
         doc_string: Documentation string.
         raw: The raw data behind this tensor. It can be anything.
-        size: The number of elements in the tensor.
-        nbytes: The number of bytes in the tensor.
         metadata_props: Metadata that will be serialized to the ONNX file.
         meta: Metadata store for graph transform passes.
     """
@@ -122,10 +123,14 @@ class TensorProtocol(ArrayCompatible, DLPackCompatible, Protocol):
     meta: MutableMapping[str, Any]
 
     @property
-    def size(self) -> int: ...
+    def size(self) -> int:
+        """The number of elements in the tensor."""
+        ...
 
     @property
-    def nbytes(self) -> int: ...
+    def nbytes(self) -> int:
+        """The number of bytes required to store the tensor."""
+        ...
 
     def numpy(self) -> np.ndarray:
         """Return the tensor as a numpy array."""
@@ -267,6 +272,7 @@ class NodeProtocol(Protocol):
     doc_string: str | None
     metadata_props: MutableMapping[str, str]
     meta: MutableMapping[str, Any]
+    device_configurations: tuple[NodeDeviceConfiguration, ...]
 
     def replace_input_with(self, index: int, value: ValueProtocol | None) -> None:
         """Set the input at the given index to the given value, replacing the original value."""
@@ -417,6 +423,7 @@ class ModelProtocol(Protocol):
     opset_imports: MutableMapping[str, int]
     metadata_props: MutableMapping[str, str]
     meta: MutableMapping[str, Any]
+    device_configurations: tuple[ModelConfiguration, ...]
 
 
 @typing.runtime_checkable
@@ -508,10 +515,9 @@ class ShapeProtocol(Protocol):
 
 @typing.runtime_checkable
 class TypeProtocol(Protocol):
-    """Protocol for ONNX tensors, Sequence tensors, Optional tensors and Sparse tensors.
+    """Protocol for ONNX tensor, sequence, optional, sparse tensor, and opaque types.
 
-    These three types of tensors share the same attribute "elem_type" so they are
-    merged in the same interface. Unlike the ONNX TensorProto, shapes are not included
+    Unlike the ONNX TensorProto, shapes are not included
     in the type and should be stored in the :class:`Value`.
 
     Attributes:
@@ -521,13 +527,13 @@ class TypeProtocol(Protocol):
             Refer to https://github.com/onnx/onnx/blob/main/docs/TypeDenotation.md#type-denotation-definition
             for pre-defined type denotations.
         elem_type: The type of its elements for nested types like Sequence[Optional] tensors.
-            Or the DataType if the type is not nested.
-        dtype: The data type of the tensor or the nested tensor.
+            Or the DataType if the type is not nested. None for opaque types.
+        dtype: The data type of the tensor or the nested tensor. None for opaque types.
     """
 
     denotation: str | None
-    elem_type: TypeProtocol | _enums.DataType
-    dtype: _enums.DataType
+    elem_type: TypeProtocol | _enums.DataType | None
+    dtype: _enums.DataType | None
 
     def __eq__(self, value: object, /) -> bool: ...
 
