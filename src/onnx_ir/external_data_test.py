@@ -16,7 +16,6 @@ import onnx.external_data_helper
 
 import onnx_ir as ir
 from onnx_ir import _core, external_data
-from onnx_ir._polyfill import zip
 
 
 def _sample_thread_count(stop: threading.Event, samples: list[int]) -> None:
@@ -511,10 +510,7 @@ class OffloadExternalTensorTest(unittest.TestCase):
 
     def setUp(self):
         # File paths
-        if sys.version_info[:2] >= (3, 10):
-            self.temp_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)  # pylint: disable=consider-using-with
-        else:
-            self.temp_dir = tempfile.TemporaryDirectory()  # pylint: disable=consider-using-with
+        self.temp_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)  # pylint: disable=consider-using-with
         self.external_data_name = "external_tensors.bin"
         self.base_path = self.temp_dir.name
         self.ext_data_1 = "external_data_1.bin"
@@ -1216,10 +1212,7 @@ class ShardedExternalDataTest(unittest.TestCase):
     """Integration tests for sharded ONNX external data via unload_from_model."""
 
     def setUp(self):
-        if sys.version_info[:2] >= (3, 10):
-            self.temp_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        else:
-            self.temp_dir = tempfile.TemporaryDirectory()
+        self.temp_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.base_path = self.temp_dir.name
 
     def tearDown(self) -> None:

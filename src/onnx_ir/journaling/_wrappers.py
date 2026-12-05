@@ -11,9 +11,10 @@ to the journal for debugging and analysis purposes.
 from __future__ import annotations
 
 import functools
-from typing import Any, Callable, TypeVar
+from collections.abc import Callable
+from typing import Any, Concatenate, TypeVar
 
-from typing_extensions import Concatenate, ParamSpec
+from typing_extensions import ParamSpec
 
 from onnx_ir import _core, _graph_containers
 from onnx_ir.journaling import _journaling

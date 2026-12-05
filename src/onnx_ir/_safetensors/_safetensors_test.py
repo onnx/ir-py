@@ -7,7 +7,6 @@ from __future__ import annotations
 import itertools
 import json
 import os
-import sys
 import tempfile
 import unittest
 import unittest.mock
@@ -18,7 +17,6 @@ import safetensors
 
 import onnx_ir as ir
 from onnx_ir import _core
-from onnx_ir._polyfill import zip
 
 
 def _attribute_tensors(model):
@@ -133,10 +131,7 @@ def _create_large_model_for_sharding() -> ir.Model:
 
 class SaveSafetensorsTest(unittest.TestCase):
     def setUp(self):
-        if sys.version_info[:2] >= (3, 10):
-            self.temp_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        else:
-            self.temp_dir = tempfile.TemporaryDirectory()
+        self.temp_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.tmpdir = self.temp_dir.name
 
     def tearDown(self) -> None:

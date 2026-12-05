@@ -27,6 +27,7 @@ import sys
 import textwrap
 import typing
 from collections.abc import (
+    Callable,
     Collection,
     Hashable,
     Iterable,
@@ -40,13 +41,11 @@ from collections.abc import (
 )
 from typing import (
     Any,
-    Callable,
     ClassVar,
     Generic,
     NamedTuple,
     Protocol,
     SupportsInt,
-    Union,
 )
 
 import ml_dtypes
@@ -68,8 +67,9 @@ from onnx_ir import (
 )
 
 if typing.TYPE_CHECKING:
+    from typing import TypeGuard
+
     import numpy.typing as npt
-    from typing_extensions import TypeGuard
 
     from onnx_ir._multi_device import (
         ModelConfiguration,
@@ -79,7 +79,7 @@ if typing.TYPE_CHECKING:
 
 TArrayCompatible = typing.TypeVar(
     "TArrayCompatible",
-    bound=Union[_protocols.ArrayCompatible, _protocols.DLPackCompatible],
+    bound=_protocols.ArrayCompatible | _protocols.DLPackCompatible,
 )
 
 # System is little endian
@@ -1132,6 +1132,10 @@ class StringTensor(TensorBase, _protocols.TensorProtocol):  # pylint: disable=to
         Sequence-backed tensors use object dtype to preserve arbitrary bytes,
         including trailing NUL bytes, and the shape of empty tensors. NumPy-backed
         tensors retain their backing array's dtype.
+
+        .. versionchanged:: 1.2.0
+            Sequence-backed tensors return ``dtype=object`` arrays of raw ``bytes``
+            instead of fixed-width ``numpy.bytes_`` arrays.
         """
         return self.__array__()
 
@@ -1269,6 +1273,11 @@ class PackedTensor(TensorBase, _protocols.TensorProtocol, Generic[TArrayCompatib
     """A tensor that stores sub-byte datatypes in packed format.
 
     .. versionadded:: 0.1.2
+
+    .. versionchanged:: 1.2.0
+        Backing buffers must be one-dimensional ``uint8`` or native-endian
+        ``uint32`` arrays. The backing buffer's ``nbytes`` is validated
+        against the logical tensor shape and dtype.
     """
 
     __slots__ = (
@@ -2912,6 +2921,8 @@ class OpaqueType(_protocols.TypeProtocol, _display.PrettyPrintable, Hashable):
 
     Opaque types have no tensor data type or element type. Both :attr:`dtype`
     and :attr:`elem_type` return None.
+
+    .. versionadded:: 1.2.0
     """
 
     __slots__ = ("denotation", "domain", "name")
@@ -5019,7 +5030,6 @@ class Attr(
         # not np.int32, np.float32, bool, etc.
         # This also allows errors to be raised at the time of construction instead of later
         # during serialization.
-        # TODO(justinchuby): Use case matching when we drop support for Python 3.9
         if value is None:
             # Value can be None for reference attributes or when it is used as a
             # placeholder for schemas

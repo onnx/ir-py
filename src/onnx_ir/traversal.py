@@ -8,14 +8,13 @@ __all__ = [
     "RecursiveGraphIterator",
 ]
 
-from collections.abc import Iterator, Reversible
-from typing import Callable, Union
+from collections.abc import Callable, Iterator, Reversible
 
 from typing_extensions import Self
 
 from onnx_ir import _core, _enums
 
-GraphLike = Union[_core.Graph, _core.Function, _core.GraphView]
+GraphLike = _core.Graph | _core.Function | _core.GraphView
 
 
 class RecursiveGraphIterator(Iterator[_core.Node], Reversible[_core.Node]):
