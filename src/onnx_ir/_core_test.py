@@ -1012,6 +1012,94 @@ class ExternalTensorTest(unittest.TestCase):
             # about permission errors
             del tensor
 
+    def test_tobytes_empty_tensor_repeated_conversions(self):
+        data_path = pathlib.Path(self.base_path) / "empty.bin"
+        data_path.write_bytes(b"")
+        for shape in ([0], [2, 0, 3]):
+            for dtype in (ir.DataType.FLOAT, ir.DataType.INT4, ir.DataType.FLOAT6E2M3):
+                for numpy_first in (False, True):
+                    with self.subTest(shape=shape, dtype=dtype, numpy_first=numpy_first):
+                        tensor = _core.ExternalTensor(
+                            data_path.name,
+                            offset=0,
+                            length=0,
+                            dtype=dtype,
+                            base_dir=self.base_path,
+                            name="empty",
+                            shape=_core.Shape(shape),
+                        )
+                        if numpy_first:
+                            tensor.numpy()
+                        for _ in range(2):
+                            self.assertEqual(tensor.tobytes(), b"")
+                            array = tensor.numpy()
+                            self.assertEqual(array.shape, tuple(shape))
+                            self.assertEqual(array.dtype, dtype.numpy())
+                            self.assertIs(tensor.numpy(), array)
+                        tensor.release()
+                        self.assertEqual(tensor.tobytes(), b"")
+
+    def test_tobytes_empty_tensor_preserves_file_access_errors(self):
+        for shape in ([0], [2, 0, 3]):
+            with self.subTest(shape=shape):
+                tensor = _core.ExternalTensor(
+                    "missing.bin",
+                    offset=0,
+                    length=0,
+                    dtype=ir.DataType.FLOAT,
+                    base_dir=self.base_path,
+                    name="empty",
+                    shape=_core.Shape(shape),
+                )
+                tensor.numpy()
+                for _ in range(2):
+                    with self.assertRaises(FileNotFoundError):
+                        tensor.tobytes()
+                with (
+                    unittest.mock.patch(
+                        "builtins.open", side_effect=PermissionError("Access denied")
+                    ),
+                    self.assertRaises(PermissionError),
+                ):
+                    tensor.tobytes()
+                tensor.invalidate()
+                with self.assertRaisesRegex(ValueError, "invalidated"):
+                    tensor.tobytes()
+
+    def test_tobytes_empty_tensor_checks_containment_after_numpy(self):
+        tensor = _core.ExternalTensor(
+            os.path.join("..", "outside.bin"),
+            offset=0,
+            length=0,
+            dtype=ir.DataType.FLOAT,
+            base_dir="",
+            name="empty",
+            shape=_core.Shape([2, 0, 3]),
+        )
+        tensor.numpy()
+        tensor.base_dir = self.base_path
+        with self.assertRaisesRegex(ValueError, "path traversal"):
+            tensor.tobytes()
+
+    def test_tobytes_empty_tensor_preserves_explicit_byte_range(self):
+        data_path = pathlib.Path(self.base_path) / "empty.bin"
+        data_path.write_bytes(b"prefixdata")
+        tensor = _core.ExternalTensor(
+            data_path.name,
+            offset=6,
+            length=4,
+            dtype=ir.DataType.FLOAT,
+            base_dir=self.base_path,
+            name="empty",
+            shape=_core.Shape([0]),
+        )
+        tensor.numpy()
+        self.assertEqual(tensor.tobytes(), b"data")
+        self.assertEqual(tensor.tobytes(), b"data")
+        data_path.write_bytes(b"prefix")
+        with self.assertRaisesRegex(OSError, "shorter than expected"):
+            tensor.tobytes()
+
     def test_tofile_basic(self):
         """Test ExternalTensor.tofile() with basic functionality."""
         external_tensor = self.model.graph.initializer[0]
@@ -4035,26 +4123,88 @@ class PackedTensorTest(unittest.TestCase):
             ("FLOAT4E2M1", ir.DataType.FLOAT4E2M1),
         ]
     )
-    def test_initialize_with_torch_tensor(self, _: str, dtype: ir.DataType):
-        packed_data = torch.tensor([424242], dtype=torch.uint32)
-        shape = _core.Shape([2, 4])
+    def test_initialize_with_packed_words(self, _: str, dtype: ir.DataType):
+        words = np.arange(6, dtype=np.uint32) * np.uint32(0x1020304)
+        for raw in (np.arange(6, dtype=np.uint8), words, words[::2], words[::-1], words[:0]):
+            packed_bytes = np.frombuffer(
+                raw.astype(raw.dtype.newbyteorder("<")).tobytes(), dtype=np.uint8
+            )
+            shape = _core.Shape([2, packed_bytes.size])
+            for packed_data in (raw, torch.from_numpy(raw.copy())):
+                with self.subTest(
+                    dtype=raw.dtype,
+                    shape=raw.shape,
+                    strides=raw.strides,
+                    backing=type(packed_data).__name__,
+                ):
+                    tensor = _core.PackedTensor(
+                        packed_data, dtype=dtype, shape=shape, name="test_packed"
+                    )
+                    self.assertEqual(tensor.dtype, dtype)
+                    self.assertEqual(tensor.shape, shape)
+                    self.assertEqual(tensor.name, "test_packed")
+                    self.assertIs(tensor.raw, packed_data)
+                    self.assertEqual(tensor.tobytes(), packed_bytes.tobytes())
+                    np.testing.assert_array_equal(tensor.numpy_packed(), packed_bytes)
+                    np.testing.assert_array_equal(
+                        tensor.numpy(),
+                        _type_casting.unpack_4bitx2(packed_bytes, shape.numpy()).view(
+                            dtype.numpy()
+                        ),
+                    )
 
-        tensor = _core.PackedTensor(packed_data, dtype=dtype, shape=shape, name="test_packed")
+    def test_rejects_non_1d_packed_buffer(self):
+        for shape in ((), (1, 1), (1, 1, 1)):
+            raw = np.zeros(shape, dtype=np.uint8)
+            for backing in (raw, torch.from_numpy(raw)):
+                with (
+                    self.subTest(shape=shape, backing=type(backing).__name__),
+                    self.assertRaisesRegex(ValueError, "Expected a 1D packed buffer"),
+                ):
+                    _core.PackedTensor(backing, dtype=ir.DataType.UINT4, shape=[2])
 
-        self.assertEqual(tensor.dtype, dtype)
-        self.assertEqual(tensor.shape, shape)
-        self.assertEqual(tensor.name, "test_packed")
-        self.assertIs(tensor.raw, packed_data)
-        self.assertEqual(tensor.tobytes(), packed_data.numpy(force=True).tobytes())
-        np.testing.assert_array_equal(
-            tensor.numpy_packed().flatten(), packed_data.numpy(force=True).view(np.uint8)
-        )
-        np.testing.assert_array_equal(
-            tensor.numpy(),
-            _type_casting.unpack_4bitx2(
-                packed_data.numpy(force=True).view(np.uint8), dims=[2, 4]
-            ).view(dtype.numpy()),
-        )
+    def test_rejects_unsupported_packed_buffer_dtype(self):
+        for dtype in (np.int8, np.uint16, np.int32, np.uint64, np.float32):
+            raw = np.zeros(1, dtype=dtype)
+            shape = [2 * raw.nbytes]
+            with (
+                self.subTest(dtype=dtype, backing="NumPy"),
+                self.assertRaisesRegex(TypeError, "native-endian uint8 or uint32"),
+            ):
+                _core.PackedTensor(raw, dtype=ir.DataType.UINT4, shape=shape)
+            with self.subTest(dtype=dtype, backing="PyTorch"):
+                tensor = _core.PackedTensor(
+                    torch.from_numpy(raw), dtype=ir.DataType.UINT4, shape=shape
+                )
+                with self.assertRaisesRegex(TypeError, "native-endian uint8 or uint32"):
+                    tensor.numpy_packed()
+        raw = np.zeros(1, dtype=np.dtype(np.uint32).newbyteorder("S"))
+        with self.assertRaisesRegex(TypeError, "native-endian uint8 or uint32"):
+            _core.PackedTensor(raw, dtype=ir.DataType.UINT4, shape=[8])
+
+    def test_validates_backing_after_array_conversion(self):
+        class ArrayWithoutMetadata:
+            def __init__(self, array):
+                self.array = array
+
+            def __array__(self, dtype=None, copy=None):
+                return self.array
+
+        for raw, error, message in (
+            (np.zeros((1, 1), dtype=np.uint8), ValueError, "Expected a 1D packed buffer"),
+            (np.zeros(1, dtype=np.int8), TypeError, "native-endian uint8 or uint32"),
+            (
+                np.zeros(2, dtype=np.uint8),
+                ValueError,
+                "Expected the packed array to be 1 bytes",
+            ),
+        ):
+            with self.subTest(shape=raw.shape, dtype=raw.dtype):
+                tensor = _core.PackedTensor(
+                    ArrayWithoutMetadata(raw), dtype=ir.DataType.UINT4, shape=[2]
+                )
+                with self.assertRaisesRegex(error, message):
+                    tensor.numpy_packed()
 
     @parameterized.parameterized.expand(
         [
@@ -4111,6 +4261,22 @@ class PackedTensorTest(unittest.TestCase):
 
     @parameterized.parameterized.expand(
         [
+            ("INT2", ir.DataType.INT2, ml_dtypes.int2, [-2, -1, 0, 1], [0x4E]),
+            ("UINT2", ir.DataType.UINT2, ml_dtypes.uint2, [0, 1, 2, 3], [0xE4]),
+            (
+                "FLOAT6E2M3",
+                ir.DataType.FLOAT6E2M3,
+                ml_dtypes.float6_e2m3fn,
+                [0, 1, 2, 3],
+                [0, 2, 81],
+            ),
+            (
+                "FLOAT6E3M2",
+                ir.DataType.FLOAT6E3M2,
+                ml_dtypes.float6_e3m2fn,
+                [0, 1, 2, 3],
+                [0, 3, 73],
+            ),
             ("INT4", ir.DataType.INT4, ml_dtypes.int4, [-8, -1, 0, 1], [0xF8, 0x10]),
             ("UINT4", ir.DataType.UINT4, ml_dtypes.uint4, [0, 1, 2, 7], [0x10, 0x72]),
             (
@@ -4125,17 +4291,16 @@ class PackedTensorTest(unittest.TestCase):
     def test_numpy_returns_unpacked_data_for_all_types(
         self, _: str, dtype: ir.DataType, np_dtype, values, packed_bytes
     ):
-        """Test that numpy() returns unpacked data for all 4-bit types."""
-        values_array = np.array(values, dtype=np_dtype)
+        """Unpack 1D storage into the logical tensor shape."""
+        values_array = np.tile(np.array(values, dtype=np_dtype), (2, 1))
 
         if packed_bytes is not None:
-            # Use pre-computed packed bytes for INT4 and UINT4
-            packed_data = np.array(packed_bytes, dtype=np.uint8)
+            packed_data = np.tile(np.array(packed_bytes, dtype=np.uint8), 2)
         else:
             # Use type casting for FLOAT4E2M1
             packed_data = _type_casting.pack_4bitx2(values_array)
 
-        shape = _core.Shape([len(values)])
+        shape = _core.Shape(values_array.shape)
         tensor = _core.PackedTensor(packed_data, dtype=dtype, shape=shape)
         result = tensor.numpy()
 
@@ -4470,6 +4635,33 @@ class StringTensorTest(unittest.TestCase):
         data = np.array([b"ABC"])
         tensor = _core.StringTensor(data)
         self.assertEqual(tensor.nbytes, 3)
+
+    def test_numpy_keeps_trailing_nul_bytes(self):
+        tensor = _core.StringTensor([b"a\x00", b"\x00", b"b"], shape=_core.Shape([3]))
+        self.assertEqual(tensor.numpy().tolist(), [b"a\x00", b"\x00", b"b"])
+
+    @parameterized.parameterized.expand([(0,), (0, 2), (2, 0)])
+    def test_numpy_empty(self, *shape):
+        tensor = _core.StringTensor([], shape=_core.Shape(shape))
+        array = tensor.numpy()
+        self.assertEqual(array.shape, shape)
+        self.assertEqual(array.dtype, object)
+
+    @parameterized.parameterized.expand(
+        [
+            ("scalar", [b"\xff\x00"], ()),
+            ("matrix", [b"", b"\x00", b"a\x00b", b"a\x00", b"\xff", b"\xc3\xa9"], (2, 3)),
+        ]
+    )
+    def test_numpy_preserves_raw_bytes(self, _, data, shape):
+        for backing in (data, np.array(data, dtype=object).reshape(shape)):
+            with self.subTest(backing=type(backing)):
+                tensor = _core.StringTensor(backing, shape=_core.Shape(shape))
+                array = tensor.numpy()
+                self.assertEqual(array.shape, shape)
+                self.assertEqual(array.dtype, object)
+                self.assertEqual(array.flatten().tolist(), data)
+                self.assertEqual(np.asarray(tensor).flatten().tolist(), data)
 
 
 class GraphCloneTest(unittest.TestCase):

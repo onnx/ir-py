@@ -5,7 +5,10 @@ from __future__ import annotations
 import unittest
 
 import numpy as np
+import onnx
 import onnxruntime as ort
+import parameterized
+import pytest
 from onnxscript import FLOAT, script
 from onnxscript import opset18 as op
 
@@ -13,7 +16,135 @@ import onnx_ir as ir
 from onnx_ir.passes.common import common_subexpression_elimination
 
 
+@pytest.mark.parametrize(
+    ("attribute", "positive", "negative"),
+    [
+        ("value_float", "0.0", "-0.0"),
+        ("value_floats", "[0.0]", "[-0.0]"),
+    ],
+)
+def test_signed_zero_float_attributes_are_not_csed(
+    attribute: str, positive: str, negative: str
+) -> None:
+    inputs = {"x": np.array([1.0, -2.0], dtype=np.float32)}
+    expected = [np.array([1.0, 0.0]), np.array([0.0, 1.0])]
+    model = ir.from_onnx_text(
+        f"""<ir_version: 10, opset_import: ["" : 18]>
+        signed_zero(float[2] x) => (float[2] positive, float[2] negative) {{
+            zp = Constant <{attribute}={positive}> ()
+            zn = Constant <{attribute}={negative}> ()
+            dp = Div (x, zp)
+            dn = Div (x, zn)
+            positive = Sigmoid (dp)
+            negative = Sigmoid (dn)
+        }}"""
+    )
+    for output in model.graph.outputs:
+        output.shape = ir.Shape([2])
+    before = ir.to_proto(model)
+    onnx.checker.check_model(before, full_check=True)
+    original = ort.InferenceSession(
+        before.SerializeToString(), providers=["CPUExecutionProvider"]
+    ).run(None, inputs)
+    result = common_subexpression_elimination.CommonSubexpressionEliminationPass()(model)
+    after = ir.to_proto(result.model)
+    onnx.checker.check_model(after, full_check=True)
+    actual = ort.InferenceSession(
+        after.SerializeToString(), providers=["CPUExecutionProvider"]
+    ).run(None, inputs)
+    for original_output, actual_output, expected_output in zip(original, actual, expected):
+        np.testing.assert_array_equal(original_output, expected_output)
+        np.testing.assert_array_equal(actual_output, expected_output)
+    assert not result.modified
+
+
 class TestCommonSubexpressionEliminationPass(unittest.TestCase):
+    @parameterized.parameterized.expand(
+        [
+            ("equal_multibyte", [b"AB", b"CD"], [b"AB", b"CD"], True),
+            ("equal_raw_bytes", [b"\xff\x00", b""], [b"\xff\x00", b""], True),
+            ("trailing_nul", [b"a"], [b"a\x00"], False),
+            ("empty_string", [b""], [b"\x00"], False),
+            ("element_boundaries", [b"a\x00", b"b"], [b"a", b"\x00b"], False),
+            ("empty_tensor", [], [], True),
+        ]
+    )
+    def test_string_constants_compared_by_contents(self, _, left, right, should_merge):
+        for backing in ("sequence", "object", "proto"):
+            with self.subTest(backing=backing):
+                constants = []
+                for data in (left, right):
+                    # Allocate independent bytes objects to expose reference-based keys.
+                    data = [bytes(bytearray(s)) for s in data]
+                    if backing == "proto":
+                        tensor = ir.serde.TensorProtoTensor(
+                            onnx.TensorProto(
+                                data_type=onnx.TensorProto.STRING,
+                                dims=[len(data)],
+                                string_data=data,
+                            )
+                        )
+                    elif backing == "object":
+                        tensor = ir.StringTensor(np.array(data, dtype=object))
+                    else:
+                        tensor = ir.StringTensor(data, shape=ir.Shape([len(data)]))
+                    constants.append(
+                        ir.node("Constant", inputs=[], attributes={"value": tensor})
+                    )
+                concat = ir.node(
+                    "Concat",
+                    inputs=[constant.outputs[0] for constant in constants],
+                    attributes={"axis": 0},
+                )
+                model = ir.Model(
+                    ir.Graph(
+                        inputs=[],
+                        outputs=concat.outputs,
+                        nodes=[*constants, concat],
+                        opset_imports={"": 18},
+                    ),
+                    ir_version=8,
+                )
+                result = common_subexpression_elimination.CommonSubexpressionEliminationPass()(
+                    model
+                )
+                self.assertEqual(result.modified, should_merge)
+                self.assertEqual(len(model.graph), 2 if should_merge else 3)
+                self.assertEqual(concat.inputs[0] is concat.inputs[1], should_merge)
+
+    @parameterized.parameterized.expand(
+        [
+            ("unicode", np.array(["caf\u00e9"])),
+            ("fixed_bytes", np.array([b"caf\xc3\xa9"], dtype="S12")),
+        ]
+    )
+    def test_string_constants_with_different_numpy_dtypes_are_csed(self, _, array):
+        tensors = (
+            ir.tensor(array),
+            ir.StringTensor([b"caf\xc3\xa9"], shape=ir.Shape([1])),
+        )
+        constants = [
+            ir.node("Constant", inputs=[], attributes={"value": tensor}) for tensor in tensors
+        ]
+        concat = ir.node(
+            "Concat",
+            inputs=[node.outputs[0] for node in constants],
+            attributes={"axis": 0},
+        )
+        model = ir.Model(
+            ir.Graph(
+                inputs=[],
+                outputs=concat.outputs,
+                nodes=[*constants, concat],
+                opset_imports={"": 18},
+            ),
+            ir_version=8,
+        )
+        result = common_subexpression_elimination.CommonSubexpressionEliminationPass()(model)
+        self.assertTrue(result.modified)
+        self.assertEqual(len(model.graph), 2)
+        self.assertIs(concat.inputs[0], concat.inputs[1])
+
     def check_graph(
         self,
         model: ir.Model,
@@ -312,6 +443,25 @@ class TestCommonSubexpressionEliminationPass(unittest.TestCase):
         # The outputs should still have the correct names
         self.assertEqual(new_graph.outputs[0].name, output_name_0)
         self.assertEqual(new_graph.outputs[1].name, output_name_1)
+
+    def test_training_dropout_evaluations_are_not_csed(self) -> None:
+        model = ir.from_onnx_text(
+            """<ir_version: 10, opset_import: ["" : 18]>
+            dropout_pair (float[8] x) => (bool[8] disagreement) {
+                ratio = Constant <value_float=0.5> ()
+                training = Constant <value=bool training_flag {1}> ()
+                a, ma = Dropout (x, ratio, training)
+                b, mb = Dropout (x, ratio, training)
+                disagreement = Xor (ma, mb)
+            }"""
+        )
+        onnx.checker.check_model(ir.to_proto(model), full_check=True)
+        result = common_subexpression_elimination.CommonSubexpressionEliminationPass()(model)
+        onnx.checker.check_model(ir.to_proto(result.model), full_check=True)
+        self.assertEqual(sum(node.op_type == "Dropout" for node in result.model.graph), 2)
+        xor = next(node for node in result.model.graph if node.op_type == "Xor")
+        self.assertIsNot(xor.inputs[0], xor.inputs[1])
+        self.assertFalse(result.modified)
 
     def test_non_deterministic_ops_are_not_csed(self):
         """Test if non-deterministic ops are not CSEd.

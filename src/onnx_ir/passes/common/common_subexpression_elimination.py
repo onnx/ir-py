@@ -9,6 +9,7 @@ __all__ = [
 ]
 
 import logging
+import struct
 from collections.abc import Sequence
 
 import onnx_ir as ir
@@ -76,13 +77,13 @@ class CommonSubexpressionEliminationPass(ir.passes.InPlacePass):
                 # The attribute value could be directly taken from the original
                 # protobuf, so we need to make a copy of it.
                 value = v.value
-                if v.type in (
-                    ir.AttributeType.INTS,
-                    ir.AttributeType.FLOATS,
-                    ir.AttributeType.STRINGS,
-                ):
-                    # For INT, FLOAT and STRING attributes, we convert them to tuples
-                    # to ensure they are hashable.
+                if v.type is ir.AttributeType.FLOAT:
+                    # Numeric equality would conflate positive and negative zero.
+                    value = (v.type, struct.pack("!d", value))
+                elif v.type is ir.AttributeType.FLOATS:
+                    value = (v.type, tuple(struct.pack("!d", item) for item in value))
+                elif v.type in (ir.AttributeType.INTS, ir.AttributeType.STRINGS):
+                    # Convert repeated attributes to hashable tuples.
                     value = tuple(value)
                 elif v.type is ir.AttributeType.TENSOR:
                     if value.size > self.size_limit:
@@ -90,8 +91,14 @@ class CommonSubexpressionEliminationPass(ir.passes.InPlacePass):
                         large_tensor = True
                         break
                     np_value = value.numpy()
-
-                    value = (np_value.shape, str(np_value.dtype), np_value.tobytes())
+                    if value.dtype.is_string():
+                        strings = tuple(
+                            s.encode("utf-8") if isinstance(s, str) else s
+                            for s in np_value.flat
+                        )
+                        value = (np_value.shape, ir.DataType.STRING, strings)
+                    else:
+                        value = (np_value.shape, str(np_value.dtype), np_value.tobytes())
                 attributes[k] = value
 
             if control_flow_op:
@@ -197,6 +204,7 @@ def _is_non_deterministic_op(node: ir.Node) -> bool:
             "RandomUniformLike",
             "RandomNormalLike",
             "Multinomial",
+            "Dropout",
         }
     )
     return node.op_type in non_deterministic_ops and _is_onnx_domain(node.domain)

@@ -20,30 +20,29 @@ __all__ = [
 
 import logging
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Union
 
 import numpy as np
 import onnx  # ruff: ignore[banned-api]
 
 from onnx_ir import _core, _enums, _protocols, serde, traversal
 
-SupportedAttrTypes = Union[
-    str,
-    int,
-    float,
-    Sequence[int],
-    Sequence[float],
-    Sequence[str],
-    _protocols.TensorProtocol,  # This includes all in-memory tensor types
-    onnx.TensorProto,
-    _core.Attr,
-    _protocols.GraphProtocol,
-    Sequence[_protocols.GraphProtocol],
-    onnx.GraphProto,
-    _protocols.TypeProtocol,
-    Sequence[_protocols.TypeProtocol],
-    None,
-]
+SupportedAttrTypes = (
+    str
+    | int
+    | float
+    | Sequence[int]
+    | Sequence[float]
+    | Sequence[str]
+    | _protocols.TensorProtocol  # This includes all in-memory tensor types
+    | onnx.TensorProto
+    | _core.Attr
+    | _protocols.GraphProtocol
+    | Sequence[_protocols.GraphProtocol]
+    | onnx.GraphProto
+    | _protocols.TypeProtocol
+    | Sequence[_protocols.TypeProtocol]
+    | None
+)
 
 
 logger = logging.getLogger(__name__)
@@ -171,7 +170,7 @@ def convert_attribute(
         tensors = []
         for t in attr:  # type: ignore[union-attr]
             if isinstance(t, onnx.TensorProto):
-                tensors.append(_core.AttrTensor(name, serde.deserialize_tensor(t)))
+                tensors.append(serde.deserialize_tensor(t))
             else:
                 tensors.append(t)  # type: ignore[arg-type]
         return _core.AttrTensors(name, tensors)  # type: ignore[arg-type]

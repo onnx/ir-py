@@ -17,6 +17,7 @@ import contextlib
 import dataclasses
 import errno
 import heapq
+import io
 import logging
 import math
 import mmap
@@ -26,6 +27,7 @@ import sys
 import textwrap
 import typing
 from collections.abc import (
+    Callable,
     Collection,
     Hashable,
     Iterable,
@@ -39,13 +41,11 @@ from collections.abc import (
 )
 from typing import (
     Any,
-    Callable,
     ClassVar,
     Generic,
     NamedTuple,
     Protocol,
     SupportsInt,
-    Union,
 )
 
 import ml_dtypes
@@ -67,8 +67,9 @@ from onnx_ir import (
 )
 
 if typing.TYPE_CHECKING:
+    from typing import TypeGuard
+
     import numpy.typing as npt
-    from typing_extensions import TypeGuard
 
     from onnx_ir._multi_device import (
         ModelConfiguration,
@@ -78,7 +79,7 @@ if typing.TYPE_CHECKING:
 
 TArrayCompatible = typing.TypeVar(
     "TArrayCompatible",
-    bound=Union[_protocols.ArrayCompatible, _protocols.DLPackCompatible],
+    bound=_protocols.ArrayCompatible | _protocols.DLPackCompatible,
 )
 
 # System is little endian
@@ -922,10 +923,16 @@ class ExternalTensor(TensorBase, _protocols.TensorProtocol):  # pylint: disable=
 
         This will load the tensor into memory.
 
-        Security: file access is gated by _load() which calls
-        _check_path_containment() to enforce path containment.
+        Empty tensors are read without memory mapping. The backing file must
+        still be accessible, unlike :meth:`numpy` for empty tensors.
+
+        Security: both _load() and tofile() enforce path containment.
         """
         self._check_validity()
+        if self.size == 0:
+            buffer = io.BytesIO()
+            self.tofile(buffer)
+            return buffer.getvalue()
         if self.raw is None:
             self._load()
         assert self.raw is not None
@@ -1048,7 +1055,7 @@ class StringTensor(TensorBase, _protocols.TensorProtocol):  # pylint: disable=to
 
     def __init__(
         self,
-        value: Sequence[bytes] | npt.NDArray[np.bytes_],
+        value: Sequence[bytes] | npt.NDArray[np.bytes_] | npt.NDArray[np.object_],
         *,
         shape: Shape | None = None,
         name: str | None = None,
@@ -1083,6 +1090,10 @@ class StringTensor(TensorBase, _protocols.TensorProtocol):  # pylint: disable=to
         assert isinstance(self._raw, Sequence), (
             f"Bug: Expected a sequence, got {type(self._raw)}"
         )
+        if dtype is None:
+            # A fixed-width bytes array would drop trailing NUL bytes, and an empty
+            # list would become float64. Keep the strings as they are.
+            dtype = object
         return np.array(self._raw, dtype=dtype).reshape(self.shape.numpy())
 
     def __dlpack__(self, *, stream: Any = None) -> Any:
@@ -1111,12 +1122,21 @@ class StringTensor(TensorBase, _protocols.TensorProtocol):  # pylint: disable=to
         return sum(len(string) for string in self.string_data())
 
     @property
-    def raw(self) -> Sequence[bytes] | npt.NDArray[np.bytes_]:
+    def raw(self) -> Sequence[bytes] | npt.NDArray[np.bytes_] | npt.NDArray[np.object_]:
         """Backing data of the tensor. Immutable."""
         return self._raw  # type: ignore[return-value]
 
-    def numpy(self) -> npt.NDArray[np.bytes_]:
-        """Return the tensor as a numpy array."""
+    def numpy(self) -> npt.NDArray[np.bytes_] | npt.NDArray[np.object_]:
+        """Return the tensor as a numpy array.
+
+        Sequence-backed tensors use object dtype to preserve arbitrary bytes,
+        including trailing NUL bytes, and the shape of empty tensors. NumPy-backed
+        tensors retain their backing array's dtype.
+
+        .. versionchanged:: 1.2.0
+            Sequence-backed tensors return ``dtype=object`` arrays of raw ``bytes``
+            instead of fixed-width ``numpy.bytes_`` arrays.
+        """
         return self.__array__()
 
     def tobytes(self) -> bytes:
@@ -1253,6 +1273,11 @@ class PackedTensor(TensorBase, _protocols.TensorProtocol, Generic[TArrayCompatib
     """A tensor that stores sub-byte datatypes in packed format.
 
     .. versionadded:: 0.1.2
+
+    .. versionchanged:: 1.2.0
+        Backing buffers must be one-dimensional ``uint8`` or native-endian
+        ``uint32`` arrays. The backing buffer's ``nbytes`` is validated
+        against the logical tensor shape and dtype.
     """
 
     __slots__ = (
@@ -1275,7 +1300,7 @@ class PackedTensor(TensorBase, _protocols.TensorProtocol, Generic[TArrayCompatib
 
         Args:
             value: The backing data of the tensor. It can be a numpy array compatible object or a DLPack compatible object.
-                The value MUST be packed in an integer dtype.
+                The packed buffer must be one-dimensional with native-endian ``uint8`` or ``uint32`` dtype.
             dtype: The data type of the tensor. Must be a supported sub-byte data type.
             shape: The shape of the tensor.
             name: The name of the tensor.
@@ -1284,7 +1309,11 @@ class PackedTensor(TensorBase, _protocols.TensorProtocol, Generic[TArrayCompatib
 
         Raises:
             TypeError: If the value is not a numpy array compatible or a DLPack compatible object.
-            TypeError: If the value is a numpy array and the dtype is not uint8 or one of the ml_dtypes dtypes.
+            TypeError: If the tensor dtype is not a supported sub-byte type, or a NumPy
+                backing buffer is not packed as uint8 or uint32. Other backing dtypes
+                are validated when converting to NumPy.
+            ValueError: If the backing buffer is not one-dimensional or its byte count
+                does not match the logical tensor shape.
         """
         super().__init__(name=name, doc_string=doc_string, metadata_props=metadata_props)
         if not _compatible_with_numpy(value) and not _compatible_with_dlpack(value):
@@ -1296,25 +1325,42 @@ class PackedTensor(TensorBase, _protocols.TensorProtocol, Generic[TArrayCompatib
         self._dtype = dtype
         self._raw = value
 
+        self._validate_backing(value)
+
+    def _validate_backing(self, value: TArrayCompatible | np.ndarray) -> None:
         if isinstance(value, np.ndarray):
-            if (
-                value.dtype == ml_dtypes.float4_e2m1fn
-                or value.dtype == ml_dtypes.uint4
-                or value.dtype == ml_dtypes.int4
-                or value.dtype == ml_dtypes.uint2
-                or value.dtype == ml_dtypes.int2
-                or value.dtype == ml_dtypes.float6_e2m3fn
-                or value.dtype == ml_dtypes.float6_e3m2fn
+            dtype = value.dtype
+            if dtype in (
+                ml_dtypes.float4_e2m1fn,
+                ml_dtypes.uint4,
+                ml_dtypes.int4,
+                ml_dtypes.uint2,
+                ml_dtypes.int2,
+                ml_dtypes.float6_e2m3fn,
+                ml_dtypes.float6_e3m2fn,
             ):
                 raise TypeError(
-                    f"PackedTensor expects the value to be packed, but got {value.dtype} which is not packed. "
-                    "Please pack the value or use `onnx_ir.Tensor`."
+                    f"PackedTensor expects the value to be packed, but got unpacked {dtype}. "
+                    "Pack it into a 1D uint8 or uint32 buffer or use `onnx_ir.Tensor`."
                 )
-            # Check after shape and dtype is set
-            if value.size != self.nbytes:
+            if dtype not in (np.uint8, np.uint32):
+                raise TypeError(
+                    f"Expected a native-endian uint8 or uint32 packed buffer, got {dtype}. "
+                    "Provide the packed bytes as a 1D uint8 or uint32 array."
+                )
+        shape = getattr(value, "shape", None)
+        if shape is not None:
+            ndim = len(shape)
+            if ndim != 1:
                 raise ValueError(
-                    f"Expected the packed array to be {self.nbytes} bytes (from shape {self.shape}), but got {value.nbytes} bytes"
+                    f"Expected a 1D packed buffer, got ndim={ndim} (shape {shape}). "
+                    "Reshape the packed buffer with `.reshape(-1)`."
                 )
+        if isinstance(value, np.ndarray) and value.nbytes != self.nbytes:
+            raise ValueError(
+                f"Expected the packed array to be {self.nbytes} bytes (from shape {self.shape}), "
+                f"but got {value.nbytes} bytes. Supply a buffer of the expected byte count or correct the logical shape."
+            )
 
     def __array__(self, dtype: Any = None, copy: bool = False) -> np.ndarray:
         return self.numpy()
@@ -1367,7 +1413,12 @@ class PackedTensor(TensorBase, _protocols.TensorProtocol, Generic[TArrayCompatib
         return _type_casting.unpack_4bitx2(array, self.shape.numpy()).view(self.dtype.numpy())
 
     def numpy_packed(self) -> npt.NDArray[np.uint8]:
-        """Return the tensor as a packed array."""
+        """Return the packed tensor as a 1D uint8 array in little-endian byte order.
+
+        Raises:
+            TypeError: If the backing buffer is not native-endian uint8 or uint32.
+            ValueError: If the backing buffer is not 1D or does not match the logical tensor size.
+        """
         if isinstance(self._raw, np.ndarray) or _compatible_with_numpy(self._raw):
             array = np.asarray(self._raw)
         else:
@@ -1375,14 +1426,14 @@ class PackedTensor(TensorBase, _protocols.TensorProtocol, Generic[TArrayCompatib
                 f"Bug: Expected DLPack or Numpy compatible objects, got {type(self._raw)}"
             )
             array = np.from_dlpack(self._raw)
-        if array.nbytes != self.nbytes:
-            raise ValueError(
-                f"Expected the packed array to be {self.nbytes} bytes (from shape {self.shape}), but got {array.nbytes} bytes"
-            )
-        array = array.view(np.uint8)
+        self._validate_backing(array)
+        if array.dtype == np.uint32:
+            if not _IS_LITTLE_ENDIAN:
+                array = array.astype("<u4")
+            array = np.ascontiguousarray(array).view(np.uint8)
         if self.dtype.bitwidth == 6:
             _type_casting._validate_packed_6bit(  # pylint: disable=protected-access
-                array.ravel(), self.shape.numpy()
+                array, self.shape.numpy()
             )
         return array
 
@@ -2870,6 +2921,8 @@ class OpaqueType(_protocols.TypeProtocol, _display.PrettyPrintable, Hashable):
 
     Opaque types have no tensor data type or element type. Both :attr:`dtype`
     and :attr:`elem_type` return None.
+
+    .. versionadded:: 1.2.0
     """
 
     __slots__ = ("denotation", "domain", "name")
@@ -4977,7 +5030,6 @@ class Attr(
         # not np.int32, np.float32, bool, etc.
         # This also allows errors to be raised at the time of construction instead of later
         # during serialization.
-        # TODO(justinchuby): Use case matching when we drop support for Python 3.9
         if value is None:
             # Value can be None for reference attributes or when it is used as a
             # placeholder for schemas

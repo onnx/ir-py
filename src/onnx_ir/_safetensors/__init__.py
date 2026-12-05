@@ -18,7 +18,6 @@ import packaging.version
 
 import onnx_ir as ir
 from onnx_ir import _core
-from onnx_ir._polyfill import zip
 from onnx_ir._shard_filename import get_shard_filename
 
 _HEADER_SIZE_NUMBER_SIZE = 8

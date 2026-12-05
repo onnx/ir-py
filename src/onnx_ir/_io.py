@@ -7,14 +7,13 @@ from __future__ import annotations
 __all__ = ["load", "save"]
 
 import os
-from typing import Callable
+from collections.abc import Callable
 
 import onnx  # ruff: ignore[banned-api]
 
 from onnx_ir import _core, _enums, _protocols, serde
 from onnx_ir import external_data as _external_data
 from onnx_ir import traversal as _traversal
-from onnx_ir._polyfill import zip
 
 
 def load(path: str | os.PathLike, format: str | None = None) -> _core.Model:

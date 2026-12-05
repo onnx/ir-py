@@ -2,6 +2,7 @@ changelog:
   exclude:
     authors:
       - dependabot
+      - "dependabot[bot]"
   categories:
     - title: Breaking Changes and Deprecations
       labels:
@@ -23,6 +24,7 @@ changelog:
       labels:
         - "module: build"
         - "module: CI pipelines"
+        - "topic: CI pipelines"
         - "module: test"
     - title: Documentation
       labels:
