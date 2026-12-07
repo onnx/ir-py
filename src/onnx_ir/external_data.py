@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import Callable
+from collections.abc import Callable
 
 __all__ = [
     "set_base_dir",
@@ -28,7 +28,6 @@ from collections.abc import Iterable, Iterator, Sequence
 
 from onnx_ir import _core, _enums, _protocols
 from onnx_ir import traversal as _traversal
-from onnx_ir._polyfill import zip
 from onnx_ir._shard_filename import get_shard_filename as _get_shard_filename
 
 # Default alignment threshold used when alignment is enabled: only tensors larger

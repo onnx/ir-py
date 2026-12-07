@@ -13,7 +13,7 @@ Before contributing, please familiarize yourself with our development guidelines
 
 ### Prerequisites
 
-- Python 3.9 or higher
+- Python 3.10 or higher
 - Git
 
 ### Setting up the Development Environment
