@@ -39,11 +39,21 @@ class TypeCastingTest(unittest.TestCase):
             ("unsigned", np.uint8),
         ]
     )
-    def test_pack_4bitx2_returns_flatten_array(self, _: str, dtype):
-        array = np.array([[[1, 2, 3, 4, 5]]], dtype=dtype)
-        expected = np.array([0x21, 0x43, 0x5], dtype=np.uint8)
-        actual = _type_casting.pack_4bitx2(array)
-        np.testing.assert_array_equal(actual, expected)
+    def test_pack_4bitx2_packs_in_c_order(self, _: str, dtype):
+        values = np.arange(0x71, 0x79, dtype=dtype)
+        scalar = values[:1].reshape(())
+        scalar.setflags(write=False)
+        for array, expected in (
+            (values[:5].reshape(1, 1, 5), [0x21, 0x43, 0x05]),
+            (values.reshape(4, 2).T, [0x31, 0x75, 0x42, 0x86]),
+            (values[:6].reshape(3, 2).T, [0x31, 0x25, 0x64]),
+            (scalar, [0x01]),
+        ):
+            with self.subTest(shape=array.shape):
+                original = array.copy()
+                actual = _type_casting.pack_4bitx2(array)
+                np.testing.assert_array_equal(actual, np.array(expected, dtype=np.uint8))
+                np.testing.assert_array_equal(array, original)
 
     def test_pack_6bit_uses_lsb_first_bit_order(self):
         expected = np.array([0x81, 0x30, 0x10], dtype=np.uint8)
