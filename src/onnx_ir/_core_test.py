@@ -102,9 +102,10 @@ class TensorTest(unittest.TestCase):
         np.testing.assert_array_equal(tensor, array.view(dtype.numpy()))
 
     def test_initialize_with_just_np_array(self):
-        array = np.random.rand(1, 2)
+        array = np.random.rand(1, 2).astype(np.float16)
         tensor = _core.Tensor(array)
-        np.testing.assert_array_equal(tensor, array)
+        actual = np.asarray(tensor)
+        np.testing.assert_equal((actual.dtype, actual), (array.dtype, array))
 
     @parameterized.parameterized.expand(
         [
@@ -852,10 +853,9 @@ class ExternalTensorTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             _to_external_tensor(tensor_proto, temp_dir, "tensor.bin")
             tensor = ir.serde.deserialize_tensor(tensor_proto, temp_dir)
-            np.testing.assert_array_equal(tensor.numpy(), expected_array)
-            # Close the mmap file by deleting the reference to tensor so Windows doesn't complain
-            # about permission errors
-            del tensor
+            actual = np.asarray(tensor).copy()
+            tensor.release()
+        np.testing.assert_equal((actual.dtype, actual), (expected_array.dtype, expected_array))
 
     def test_external_tensor_bfloat16(self):
         expected_array = np.array(
