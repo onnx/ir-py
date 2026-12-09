@@ -559,7 +559,9 @@ class Tensor(TensorBase, _protocols.TensorProtocol, Generic[TArrayCompatible]): 
         self._raw = value
 
     def __array__(self, dtype: Any = None) -> np.ndarray:
-        if isinstance(self._raw, np.ndarray) or _compatible_with_numpy(self._raw):
+        if isinstance(self._raw, np.ndarray):
+            return np.asarray(self._raw, dtype=dtype)
+        if _compatible_with_numpy(self._raw):
             return self._raw.__array__(dtype)
         assert _compatible_with_dlpack(self._raw), (
             f"Bug: Expected DLPack or Numpy compatible objects, got {type(self._raw)}"
@@ -883,11 +885,7 @@ class ExternalTensor(TensorBase, _protocols.TensorProtocol):  # pylint: disable=
             self._array = self._array.reshape(shape)
 
     def __array__(self, dtype: Any = None) -> np.ndarray:
-        self._check_validity()
-        if self._array is None:
-            self._load()
-        assert self._array is not None
-        return self._array.__array__(dtype)
+        return np.asarray(self.numpy(), dtype=dtype)
 
     def __dlpack__(self, *, stream: Any = None) -> Any:
         raise NotImplementedError(
@@ -1038,7 +1036,11 @@ class ExternalTensor(TensorBase, _protocols.TensorProtocol):  # pylint: disable=
         self._valid = False
 
     def release(self) -> None:
-        """Delete all references to the memory buffer and close the memory-mapped file."""
+        """Release the tensor's references and close the memory-mapped file.
+
+        A live view from ``numpy()`` or ``np.asarray(tensor)`` can keep the buffer
+        exported. If closing raises ``BufferError``, drop the views and retry.
+        """
         self._array = None
         if self.raw is not None:
             self.raw.close()
