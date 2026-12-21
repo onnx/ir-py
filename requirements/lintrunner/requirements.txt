@@ -3,7 +3,7 @@ lintrunner-adapters>=0.14.1
 # RUFF, RUFF-FIX
 ruff==0.17.6
 # MYPY
-mypy==2.4.1
+mypy==2.5.0
 types-PyYAML==6.0.12.20261113
 # EDITORCONFIG-CHECKER
 editorconfig-checker==3.11.1
