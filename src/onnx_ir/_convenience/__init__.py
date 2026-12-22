@@ -547,6 +547,16 @@ def replace_nodes_and_values(
     graph_or_function.remove(old_nodes, safe=True)
 
 
+def _string_constant_tensor(
+    value: str | Sequence[str], name: str | None
+) -> _core.StringTensor:
+    """Encode ONNX string attributes without NumPy's implicit ASCII conversion."""
+    data = (
+        value.encode("utf-8") if isinstance(value, str) else [s.encode("utf-8") for s in value]
+    )
+    return _core.StringTensor(np.array(data, dtype=object), name=name)
+
+
 def get_const_tensor(
     value: _core.Value, propagate_shape_type: bool = False
 ) -> _protocols.TensorProtocol | None:
@@ -613,9 +623,7 @@ def get_const_tensor(
                 np.array(attr_value.value, dtype=np.int64), name=ir_value.name
             )
         elif attr_name in {"value_string", "value_strings"}:
-            tensor = _core.StringTensor(
-                np.array(attr_value.value, dtype=np.bytes_), name=ir_value.name
-            )
+            tensor = _string_constant_tensor(attr_value.value, ir_value.name)
         elif attr_name == "value":
             tensor = attr_value.as_tensor()
         else:
