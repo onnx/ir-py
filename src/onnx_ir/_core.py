@@ -523,7 +523,7 @@ class Tensor(TensorBase, _protocols.TensorProtocol, Generic[TArrayCompatible]): 
                     f"Expected an object with a shape attribute, but {type(value)} does not have shape. "
                     "Please specify the shape explicitly."
                 )
-            self._shape = Shape(getattr(value, "shape"), frozen=True)  # ruff: ignore[get-attr-with-constant]
+            self._shape = Shape(getattr(value, "shape"), frozen=True)  # ruff: ignore[getattr-with-constant]
         else:
             self._shape = shape
             self._shape.freeze()
@@ -1080,7 +1080,7 @@ class StringTensor(TensorBase, _protocols.TensorProtocol):  # pylint: disable=to
                     f"Expected an object with a shape attribute, but {type(value)} does not have shape. "
                     "Please specify the shape explicitly."
                 )
-            self._shape = Shape(getattr(value, "shape"), frozen=True)  # ruff: ignore[get-attr-with-constant]
+            self._shape = Shape(getattr(value, "shape"), frozen=True)  # ruff: ignore[getattr-with-constant]
         else:
             self._shape = shape
             self._shape.freeze()
@@ -3023,19 +3023,19 @@ class _OpHandlerProtocol(Protocol):
         For consistency, none of the other comparison operators are included.
     """
 
-    def Add(self, lhs, rhs) -> Value:  # ruff: ignore[invalid-function-name]
+    def Add(self, lhs, rhs) -> Value:  # ruff: ignore[non-lowercase-function-name]
         """Compute ``lhs + rhs``."""
 
-    def Sub(self, lhs, rhs) -> Value:  # ruff: ignore[invalid-function-name]
+    def Sub(self, lhs, rhs) -> Value:  # ruff: ignore[non-lowercase-function-name]
         """Compute ``lhs - rhs``."""
 
-    def Mul(self, lhs, rhs) -> Value:  # ruff: ignore[invalid-function-name]
+    def Mul(self, lhs, rhs) -> Value:  # ruff: ignore[non-lowercase-function-name]
         """Compute ``lhs * rhs``."""
 
-    def Div(self, lhs, rhs) -> Value:  # ruff: ignore[invalid-function-name]
+    def Div(self, lhs, rhs) -> Value:  # ruff: ignore[non-lowercase-function-name]
         """Compute ``lhs / rhs``."""
 
-    def Neg(self, operand) -> Value:  # ruff: ignore[invalid-function-name]
+    def Neg(self, operand) -> Value:  # ruff: ignore[non-lowercase-function-name]
         """Compute ``-operand``."""
 
 
@@ -3596,7 +3596,7 @@ class Value(WithArithmeticMethods, _protocols.ValueProtocol, _display.PrettyPrin
 
 
 @deprecated("Input is deprecated since 0.1.9. Use ir.val(...) instead.")
-def Input(  # ruff: ignore[invalid-function-name]
+def Input(  # ruff: ignore[non-lowercase-function-name]
     name: str | None = None,
     shape: Shape | None = None,
     type: _protocols.TypeProtocol | None = None,
@@ -5230,7 +5230,7 @@ class Attr(
 # NOTE: The following functions are just for convenience
 
 
-def RefAttr(  # ruff: ignore[invalid-function-name]
+def RefAttr(  # ruff: ignore[non-lowercase-function-name]
     name: str,
     ref_attr_name: str,
     type: _enums.AttributeType,
@@ -5251,7 +5251,7 @@ def RefAttr(  # ruff: ignore[invalid-function-name]
     return Attr(name, type, None, ref_attr_name=ref_attr_name, doc_string=doc_string)
 
 
-def AttrFloat32(name: str, value: float | np.floating, doc_string: str | None = None) -> Attr:  # ruff: ignore[invalid-function-name]
+def AttrFloat32(name: str, value: float | np.floating, doc_string: str | None = None) -> Attr:  # ruff: ignore[non-lowercase-function-name]
     """Create a float attribute."""
     # NOTE: The function name is capitalized to maintain API backward compatibility.
     return Attr(
@@ -5262,7 +5262,7 @@ def AttrFloat32(name: str, value: float | np.floating, doc_string: str | None = 
     )
 
 
-def AttrInt64(name: str, value: int | np.integer, doc_string: str | None = None) -> Attr:  # ruff: ignore[invalid-function-name]
+def AttrInt64(name: str, value: int | np.integer, doc_string: str | None = None) -> Attr:  # ruff: ignore[non-lowercase-function-name]
     """Create an int attribute."""
     # NOTE: The function name is capitalized to maintain API backward compatibility.
     return Attr(
@@ -5273,7 +5273,7 @@ def AttrInt64(name: str, value: int | np.integer, doc_string: str | None = None)
     )
 
 
-def AttrString(name: str, value: str, doc_string: str | None = None) -> Attr:  # ruff: ignore[invalid-function-name]
+def AttrString(name: str, value: str, doc_string: str | None = None) -> Attr:  # ruff: ignore[non-lowercase-function-name]
     """Create a str attribute."""
     # NOTE: The function name is capitalized to maintain API backward compatibility.
     return Attr(
@@ -5284,7 +5284,7 @@ def AttrString(name: str, value: str, doc_string: str | None = None) -> Attr:  #
     )
 
 
-def AttrTensor(  # ruff: ignore[invalid-function-name]
+def AttrTensor(  # ruff: ignore[non-lowercase-function-name]
     name: str, value: _protocols.TensorProtocol, doc_string: str | None = None
 ) -> Attr:
     """Create a tensor attribute."""
@@ -5297,7 +5297,7 @@ def AttrTensor(  # ruff: ignore[invalid-function-name]
     )
 
 
-def AttrGraph(name: str, value: Graph, doc_string: str | None = None) -> Attr:  # ruff: ignore[invalid-function-name]
+def AttrGraph(name: str, value: Graph, doc_string: str | None = None) -> Attr:  # ruff: ignore[non-lowercase-function-name]
     """Create a graph attribute."""
     # NOTE: The function name is capitalized to maintain API backward compatibility.
     return Attr(
@@ -5308,7 +5308,7 @@ def AttrGraph(name: str, value: Graph, doc_string: str | None = None) -> Attr:  
     )
 
 
-def AttrFloat32s(name: str, value: Sequence[float], doc_string: str | None = None) -> Attr:  # ruff: ignore[invalid-function-name]
+def AttrFloat32s(name: str, value: Sequence[float], doc_string: str | None = None) -> Attr:  # ruff: ignore[non-lowercase-function-name]
     """Create a float sequence attribute."""
     # NOTE: The function name is capitalized to maintain API backward compatibility.
     return Attr(
@@ -5319,7 +5319,7 @@ def AttrFloat32s(name: str, value: Sequence[float], doc_string: str | None = Non
     )
 
 
-def AttrInt64s(name: str, value: Sequence[int], doc_string: str | None = None) -> Attr:  # ruff: ignore[invalid-function-name]
+def AttrInt64s(name: str, value: Sequence[int], doc_string: str | None = None) -> Attr:  # ruff: ignore[non-lowercase-function-name]
     """Create an int sequence attribute."""
     # NOTE: The function name is capitalized to maintain API backward compatibility.
     return Attr(
@@ -5330,7 +5330,7 @@ def AttrInt64s(name: str, value: Sequence[int], doc_string: str | None = None) -
     )
 
 
-def AttrStrings(name: str, value: Sequence[str], doc_string: str | None = None) -> Attr:  # ruff: ignore[invalid-function-name]
+def AttrStrings(name: str, value: Sequence[str], doc_string: str | None = None) -> Attr:  # ruff: ignore[non-lowercase-function-name]
     """Create a string sequence attribute."""
     # NOTE: The function name is capitalized to maintain API backward compatibility.
     return Attr(
@@ -5341,7 +5341,7 @@ def AttrStrings(name: str, value: Sequence[str], doc_string: str | None = None) 
     )
 
 
-def AttrTensors(  # ruff: ignore[invalid-function-name]
+def AttrTensors(  # ruff: ignore[non-lowercase-function-name]
     name: str, value: Sequence[_protocols.TensorProtocol], doc_string: str | None = None
 ) -> Attr:
     """Create a tensor sequence attribute."""
@@ -5354,7 +5354,7 @@ def AttrTensors(  # ruff: ignore[invalid-function-name]
     )
 
 
-def AttrGraphs(name: str, value: Sequence[Graph], doc_string: str | None = None) -> Attr:  # ruff: ignore[invalid-function-name]
+def AttrGraphs(name: str, value: Sequence[Graph], doc_string: str | None = None) -> Attr:  # ruff: ignore[non-lowercase-function-name]
     """Create a graph sequence attribute."""
     # NOTE: The function name is capitalized to maintain API backward compatibility.
     return Attr(
@@ -5366,7 +5366,7 @@ def AttrGraphs(name: str, value: Sequence[Graph], doc_string: str | None = None)
 
 
 # NOTE: SparseTensor should be a sparse tensor proto
-def AttrSparseTensor(  # ruff: ignore[invalid-function-name]
+def AttrSparseTensor(  # ruff: ignore[non-lowercase-function-name]
     name: str, value: _protocols.SparseTensorProtocol, doc_string: str | None = None
 ) -> Attr:
     """Create a sparse tensor attribute."""
@@ -5379,7 +5379,7 @@ def AttrSparseTensor(  # ruff: ignore[invalid-function-name]
     )
 
 
-def AttrSparseTensors(  # ruff: ignore[invalid-function-name]
+def AttrSparseTensors(  # ruff: ignore[non-lowercase-function-name]
     name: str, value: Sequence[_protocols.SparseTensorProtocol], doc_string: str | None = None
 ) -> Attr:
     """Create a sparse tensor sequence attribute."""
@@ -5403,7 +5403,7 @@ class TypeAndShape:
     shape: Shape | None
 
 
-def AttrTypeProto(name: str, value: TypeAndShape, doc_string: str | None = None) -> Attr:  # ruff: ignore[invalid-function-name]
+def AttrTypeProto(name: str, value: TypeAndShape, doc_string: str | None = None) -> Attr:  # ruff: ignore[non-lowercase-function-name]
     """Create a type attribute."""
     # NOTE: The function name is capitalized to maintain API backward compatibility.
     return Attr(
@@ -5414,7 +5414,7 @@ def AttrTypeProto(name: str, value: TypeAndShape, doc_string: str | None = None)
     )
 
 
-def AttrTypeProtos(  # ruff: ignore[invalid-function-name]
+def AttrTypeProtos(  # ruff: ignore[non-lowercase-function-name]
     name: str, value: Sequence[TypeAndShape], doc_string: str | None = None
 ) -> Attr:
     """Create a type sequence attribute."""
