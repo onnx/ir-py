@@ -548,12 +548,15 @@ def replace_nodes_and_values(
 
 
 def string_constant_tensor(
-    value: str | Sequence[str], name: str | None
+    value: str | bytes | Sequence[str | bytes], name: str | None
 ) -> _core.StringTensor:
     """Encode ONNX string attributes without NumPy's implicit ASCII conversion."""
-    data = (
-        value.encode("utf-8") if isinstance(value, str) else [s.encode("utf-8") for s in value]
-    )
+    if isinstance(value, str):
+        data: bytes | list[bytes] = value.encode("utf-8")
+    elif isinstance(value, bytes):
+        data = value
+    else:
+        data = [s.encode("utf-8") if isinstance(s, str) else s for s in value]
     return _core.StringTensor(np.array(data, dtype=object), name=name)
 
 
