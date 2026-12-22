@@ -117,7 +117,7 @@ class LiftConstantsToInitializersPass(ir.passes.InPlacePass):
                 attr_value.as_floats(), dtype=ir.DataType.FLOAT, name=initializer_name
             )
         elif attr_name in ("value_string", "value_strings"):
-            tensor = _convenience._string_constant_tensor(attr_value.value, initializer_name)
+            tensor = _convenience.string_constant_tensor(attr_value.value, initializer_name)
         else:
             raise ValueError(
                 f"Unsupported constant node '{node.name}' attribute '{attr_name}'"
