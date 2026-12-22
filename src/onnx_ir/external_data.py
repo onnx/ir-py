@@ -683,7 +683,7 @@ class _ExternalDataWriter:
             data_file = getattr(thread_local, "data_file", None)
             if data_file is None:
                 # Closed below after all workers are done.
-                data_file = open(  # ruff: ignore[open-file-with-context-handler]
+                data_file = open(  # ruff: ignore[open-file-without-context-manager]
                     self._file_path, "r+b"
                 )
                 thread_local.data_file = data_file
