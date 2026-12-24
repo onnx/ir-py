@@ -5,6 +5,7 @@
 import unittest
 
 import numpy as np
+import onnx
 import parameterized
 
 import onnx_ir as ir
@@ -12,6 +13,28 @@ from onnx_ir import _convenience
 
 
 class GetConstantTensorTest(unittest.TestCase):
+    @parameterized.parameterized.expand(
+        [
+            ("value_string", "한글", [], ["한글".encode()]),
+            ("value_strings", ["cat", "蓝"], [2], [b"cat", "蓝".encode()]),
+        ]
+    )
+    def test_utf8_string_constant(self, key, value, dims, expected):
+        node = ir.node("Constant", [], {key: value})
+        tensor = _convenience.get_const_tensor(node.outputs[0])
+        proto = ir.to_proto(tensor)
+        self.assertEqual(list(proto.dims), dims)
+        self.assertEqual(list(proto.string_data), expected)
+
+    def test_undecodable_string_constant(self):
+        proto = onnx.NodeProto(op_type="Constant", output=["out"])
+        proto.attribute.add(name="value_string", type=onnx.AttributeProto.STRING, s=b"\xff")
+        node = ir.from_proto(proto)
+        tensor = _convenience.get_const_tensor(node.outputs[0])
+        result = ir.to_proto(tensor)
+        self.assertEqual(list(result.dims), [])
+        self.assertEqual(list(result.string_data), [b"\xff"])
+
     def test_direct_const_value(self):
         # Test when value has a direct const_value
         tensor = ir.Tensor(np.array([1, 2, 3], dtype=np.int64), name="test_tensor")

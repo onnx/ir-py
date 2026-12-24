@@ -13,9 +13,8 @@ __all__ = [
 
 import logging
 
-import numpy as np
-
 import onnx_ir as ir
+from onnx_ir import _convenience
 
 logger = logging.getLogger(__name__)
 
@@ -118,9 +117,7 @@ class LiftConstantsToInitializersPass(ir.passes.InPlacePass):
                 attr_value.as_floats(), dtype=ir.DataType.FLOAT, name=initializer_name
             )
         elif attr_name in ("value_string", "value_strings"):
-            tensor = ir.StringTensor(
-                np.array(attr_value.value, dtype=np.bytes_), name=initializer_name
-            )
+            tensor = _convenience.string_constant_tensor(attr_value.value, initializer_name)
         else:
             raise ValueError(
                 f"Unsupported constant node '{node.name}' attribute '{attr_name}'"
