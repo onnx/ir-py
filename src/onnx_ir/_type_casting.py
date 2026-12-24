@@ -16,15 +16,13 @@ if typing.TYPE_CHECKING:
 
 def pack_4bitx2(array: np.ndarray) -> npt.NDArray[np.uint8]:
     """Convert a numpy array to flatten, packed int4/uint4. Elements must be in the correct range."""
-    # Create a 1D copy
-    array_flat = array.ravel().view(np.uint8).copy()
-    size = array.size
-    odd_sized = size % 2 == 1
-    if odd_sized:
-        array_flat.resize([size + 1], refcheck=False)
-    array_flat &= 0x0F
-    array_flat[1::2] <<= 4
-    return array_flat[0::2] | array_flat[1::2]  # type: ignore[return-type]
+    raw = array.view(np.uint8)
+    if raw.ndim == 0 or raw.shape[-1] % 2:
+        raw = raw.reshape(-1)
+    high = raw[..., 1::2]
+    packed = np.bitwise_and(raw[..., ::2], np.uint8(0x0F), order="C")
+    packed[..., : high.shape[-1]] |= high << np.uint8(4)
+    return packed.reshape(-1)
 
 
 def unpack_4bitx2(data: npt.NDArray[np.uint8], dims: Sequence[int]) -> npt.NDArray[np.uint8]:
