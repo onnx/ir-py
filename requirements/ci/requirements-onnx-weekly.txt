@@ -1,1 +1,1 @@
-onnx-weekly==1.25.0.dev20261214
+onnx-weekly==1.25.0.dev20261221
