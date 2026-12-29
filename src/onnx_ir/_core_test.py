@@ -1,6 +1,6 @@
 # Copyright (c) ONNX Project Contributors
 # SPDX-License-Identifier: Apache-2.0
-# ruff: file-ignore[invalid-function-name]
+# ruff: file-ignore[non-lowercase-function-name]
 from __future__ import annotations
 
 import copy
