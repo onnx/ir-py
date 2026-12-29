@@ -161,6 +161,8 @@ class TestLiftConstantsToInitializersPass(unittest.TestCase):
             (1.0, "value_float", np.float32, False),
             (1, "value_int", np.int64, True),
             (1, "value_int", np.int64, False),
+            ("한글", "value_string", np.bytes_, True),
+            (["cat", "蓝"], "value_strings", np.bytes_, True),
             ("hello world!", "value_string", np.bytes_, True),
             ("hello world!", "value_string", np.bytes_, False),
             ([1.0, 2.0, 3.0], "value_floats", np.float32, True),
@@ -217,10 +219,12 @@ class TestLiftConstantsToInitializersPass(unittest.TestCase):
             self.assertTrue(result.modified)
             # Check that the constant node is lifted to an initializer
             self.assertEqual(len(result.model.graph.initializers), 1)
-            np.testing.assert_array_equal(
-                result.model.graph.initializers["val_1"].const_value.numpy(),
-                np.array(constant_value, dtype=np_dtype),
-            )
+            tensor = result.model.graph.initializers["val_1"].const_value
+            if np_dtype is np.bytes_:
+                expected = np.char.encode(np.array(value), encoding="utf-8")
+            else:
+                expected = np.array(value, dtype=np_dtype)
+            np.testing.assert_array_equal(tensor.numpy(), expected)
         else:
             self.assertFalse(result.modified)
             # Check that the constant node is not lifted to an initializer
