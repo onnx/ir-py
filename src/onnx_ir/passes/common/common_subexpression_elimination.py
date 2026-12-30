@@ -10,7 +10,7 @@ __all__ = [
 
 import logging
 import struct
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 import onnx_ir as ir
 
@@ -39,16 +39,22 @@ class CommonSubexpressionEliminationPass(ir.passes.InPlacePass):
     def call(self, model: ir.Model) -> ir.passes.PassResult:
         """Return the same ir.Model but with CSE applied to the graph."""
         graph = model.graph
-        modified = self._eliminate_common_subexpression(graph)
+        modified = self._eliminate_common_subexpression(graph, model.functions)
 
         return ir.passes.PassResult(
             model,
             modified=modified,
         )
 
-    def _eliminate_common_subexpression(self, graph: ir.Graph) -> bool:
+    def _eliminate_common_subexpression(
+        self,
+        graph: ir.Graph,
+        functions: Mapping[ir.OperatorIdentifier, ir.Function],
+    ) -> bool:
         """Eliminate common subexpression in ONNX graphs."""
         modified: bool = False
+        # Whether each function called so far contains a non-deterministic op
+        non_deterministic_functions: dict[ir.OperatorIdentifier, bool] = {}
         # node to node identifier, length of outputs, inputs, and attributes
         existing_node_info_to_the_node: dict[
             tuple[
@@ -111,7 +117,7 @@ class CommonSubexpressionEliminationPass(ir.passes.InPlacePass):
                 logger.debug("Skipping large tensor in node %s", node)
                 continue
 
-            if _is_non_deterministic_op(node):
+            if _is_non_deterministic(node, functions, non_deterministic_functions):
                 # If the node is a non-deterministic op, we skip it.
                 logger.debug("Skipping non-deterministic op %s", node)
                 continue
@@ -196,6 +202,28 @@ def _remove_node_and_replace_values(
     graph.remove(remove_node, safe=True)
 
 
+def _is_non_deterministic(
+    node: ir.Node,
+    functions: Mapping[ir.OperatorIdentifier, ir.Function],
+    non_deterministic_functions: dict[ir.OperatorIdentifier, bool],
+) -> bool:
+    """Check if the node is, or calls a function containing, a non-deterministic op.
+
+    Results for functions are cached in ``non_deterministic_functions``.
+    """
+    op_id = node.op_identifier()
+    if op_id not in functions:
+        return _is_non_deterministic_op(node)
+    if op_id not in non_deterministic_functions:
+        # Set a value first so that an (invalid) recursive function does not loop forever.
+        non_deterministic_functions[op_id] = False
+        non_deterministic_functions[op_id] = any(
+            _is_non_deterministic(inner_node, functions, non_deterministic_functions)
+            for inner_node in functions[op_id].all_nodes()
+        )
+    return non_deterministic_functions[op_id]
+
+
 def _is_non_deterministic_op(node: ir.Node) -> bool:
     non_deterministic_ops = frozenset(
         {
@@ -204,6 +232,7 @@ def _is_non_deterministic_op(node: ir.Node) -> bool:
             "RandomUniformLike",
             "RandomNormalLike",
             "Multinomial",
+            "Bernoulli",
             "Dropout",
         }
     )
