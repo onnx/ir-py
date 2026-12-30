@@ -13,7 +13,7 @@ from onnxscript import FLOAT, script
 from onnxscript import opset18 as op
 
 import onnx_ir as ir
-from onnx_ir.passes.common import common_subexpression_elimination
+from onnx_ir.passes.common import common_subexpression_elimination, unused_removal
 
 
 @pytest.mark.parametrize(
@@ -56,6 +56,97 @@ def test_signed_zero_float_attributes_are_not_csed(
         np.testing.assert_array_equal(original_output, expected_output)
         np.testing.assert_array_equal(actual_output, expected_output)
     assert not result.modified
+
+
+def _apply_cse_and_compare(model: ir.Model) -> ir.passes.PassResult:
+    """Apply CSE and check that the model stays valid with unchanged results."""
+    inputs = {"x": np.array([3.0, 1.0, 2.0, 1.0], dtype=np.float32)}
+    before = ir.to_proto(model)
+    onnx.checker.check_model(before, full_check=True)
+    original = ort.InferenceSession(
+        before.SerializeToString(), providers=["CPUExecutionProvider"]
+    ).run(None, inputs)
+    result = common_subexpression_elimination.CommonSubexpressionEliminationPass()(model)
+    after = ir.to_proto(result.model)
+    onnx.checker.check_model(after, full_check=True)
+    actual = ort.InferenceSession(
+        after.SerializeToString(), providers=["CPUExecutionProvider"]
+    ).run(None, inputs)
+    for original_output, actual_output in zip(original, actual):
+        np.testing.assert_array_equal(original_output, actual_output)
+    return result
+
+
+@pytest.mark.parametrize(
+    ("outputs", "body", "unique_count", "modified"),
+    [
+        pytest.param(
+            "float[U] a, int64[N] i",
+            """a, "" = Unique (x)
+            b, j = Unique (x)
+            i = Identity (j)""",
+            2,
+            False,
+            id="omitted_first_used_by_node",
+        ),
+        pytest.param(
+            "float[U] a, int64[N] j",
+            """a, "" = Unique (x)
+            b, j = Unique (x)""",
+            2,
+            False,
+            id="omitted_first_used_by_graph_output",
+        ),
+        pytest.param(
+            "float[U] a, int64[N] k, float[U] c",
+            """a, k = Unique (x)
+            b, "" = Unique (x)
+            c = Neg (b)""",
+            1,
+            True,
+            id="omitted_second",
+        ),
+        pytest.param(
+            "float[U] a, int64[N] i, int64[N] k",
+            """a, "" = Unique (x)
+            b, j = Unique (x)
+            c, l = Unique (x)
+            i = Identity (j)
+            k = Identity (l)""",
+            2,
+            True,
+            id="later_duplicate_reuses_complete_node",
+        ),
+    ],
+)
+def test_cse_with_omitted_optional_outputs(
+    outputs: str, body: str, unique_count: int, modified: bool
+) -> None:
+    model = ir.from_onnx_text(
+        f"""<ir_version: 10, opset_import: ["" : 18]>
+        omitted_outputs (float[4] x) => ({outputs}) {{
+            {body}
+        }}"""
+    )
+    result = _apply_cse_and_compare(model)
+    unique_nodes = [node for node in result.model.graph if node.op_type == "Unique"]
+    assert len(unique_nodes) == unique_count
+    assert result.modified == modified
+
+
+def test_cse_after_unused_optional_output_is_removed() -> None:
+    model = ir.from_onnx_text(
+        """<ir_version: 10, opset_import: ["" : 18]>
+        unused_output (float[4] x) => (float[U] a, int64[N] v, int64[N] i, int64[N] w) {
+            a, u, v = Unique (x)
+            b, j, w = Unique (x)
+            i = Identity (j)
+        }"""
+    )
+    unused_removal.RemoveUnusedNodesPass()(model)
+    assert model.graph[0].outputs[1].name == ""
+    _apply_cse_and_compare(model)
+    assert sum(node.op_type == "Unique" for node in model.graph) == 2
 
 
 class TestCommonSubexpressionEliminationPass(unittest.TestCase):
