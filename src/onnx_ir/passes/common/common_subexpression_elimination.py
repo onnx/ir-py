@@ -123,12 +123,17 @@ class CommonSubexpressionEliminationPass(ir.passes.InPlacePass):
                 tuple(sorted(attributes.items())),
             )
             # Check if the node is a common subexpression.
-            if node_info in existing_node_info_to_the_node:
+            existing_node = existing_node_info_to_the_node.get(node_info)
+            # An omitted optional output (name "") cannot stand in for one that
+            # this node provides. A name of None only means not yet named.
+            if existing_node is not None and not any(
+                existing_output.name == "" and output.name != ""
+                for existing_output, output in zip(existing_node.outputs, node.outputs)
+            ):
                 # If it is, this node has an existing node with the same
                 # operator, number of outputs, inputs, and attributes.
                 # We replace the node with the existing node.
                 modified = True
-                existing_node = existing_node_info_to_the_node[node_info]
                 _remove_node_and_replace_values(
                     graph,
                     remove_node=node,
@@ -137,7 +142,8 @@ class CommonSubexpressionEliminationPass(ir.passes.InPlacePass):
                 )
                 logger.debug("Reusing node %s", existing_node)
             else:
-                # If it is not, add to the mapping.
+                # If it is not, add to the mapping. A node that lacked a match only
+                # because of omitted outputs takes over, so later ones can reuse it.
                 existing_node_info_to_the_node[node_info] = node
         return modified
 
