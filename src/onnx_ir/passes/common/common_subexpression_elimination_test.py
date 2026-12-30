@@ -463,6 +463,61 @@ class TestCommonSubexpressionEliminationPass(unittest.TestCase):
         self.assertIsNot(xor.inputs[0], xor.inputs[1])
         self.assertFalse(result.modified)
 
+    def test_bernoulli_evaluations_are_not_csed(self) -> None:
+        model = ir.from_onnx_text(
+            """<ir_version: 10, opset_import: ["" : 18]>
+            bernoulli_pair (float[8] p) => (float[8] difference) {
+                a = Bernoulli (p)
+                b = Bernoulli (p)
+                difference = Sub (a, b)
+            }"""
+        )
+        result = common_subexpression_elimination.CommonSubexpressionEliminationPass()(model)
+        onnx.checker.check_model(ir.to_proto(result.model), full_check=True)
+        self.assertEqual([node.op_type for node in model.graph], ["Bernoulli"] * 2 + ["Sub"])
+        self.assertIsNot(model.graph[2].inputs[0], model.graph[2].inputs[1])
+        self.assertFalse(result.modified)
+
+    @parameterized.parameterized.expand(
+        [
+            ("direct", "Noise", False),
+            ("nested_call", "Wrapper", False),
+            ("inside_subgraph", "Branch", False),
+            ("deterministic", "Double", True),
+        ]
+    )
+    def test_function_calls_are_csed_only_when_deterministic(
+        self, _: str, function_name: str, csed: bool
+    ) -> None:
+        model = ir.from_onnx_text(
+            f"""<ir_version: 10, opset_import: ["" : 18, "local" : 1]>
+            call_pair (float[8] x) => (float[8] difference) {{
+                a = local.{function_name} (x)
+                b = local.{function_name} (x)
+                difference = Sub (a, b)
+            }}
+            <domain: "local", opset_import: ["" : 18, "local" : 1]>
+            Wrapper (x) => (y) {{ y = local.Noise (x) }}
+            <domain: "local", opset_import: ["" : 18]>
+            Noise (x) => (y) {{ y = RandomNormalLike (x) }}
+            <domain: "local", opset_import: ["" : 18]>
+            Branch (x) => (y) {{
+                condition = Constant <value = bool {{1}}> ()
+                y = If (condition) <
+                    then_branch = random_branch () => (t) {{ t = RandomNormalLike (x) }},
+                    else_branch = identity_branch () => (e) {{ e = Identity (x) }}
+                >
+            }}
+            <domain: "local", opset_import: ["" : 18]>
+            Double (x) => (y) {{ y = Add (x, x) }}
+            """
+        )
+        result = common_subexpression_elimination.CommonSubexpressionEliminationPass()(model)
+        onnx.checker.check_model(ir.to_proto(result.model), full_check=True)
+        calls = [node for node in model.graph if node.op_type == function_name]
+        self.assertEqual(len(calls), 1 if csed else 2)
+        self.assertEqual(result.modified, csed)
+
     def test_non_deterministic_ops_are_not_csed(self):
         """Test if non-deterministic ops are not CSEd.
 
