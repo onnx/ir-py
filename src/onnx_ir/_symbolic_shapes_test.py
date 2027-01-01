@@ -217,6 +217,39 @@ class ShapeEvaluateTest(unittest.TestCase):
 class ParseSymbolicExpressionTest(unittest.TestCase):
     """Tests for the parse_symbolic_expression function."""
 
+    def test_rounding_and_absolute_value_functions(self):
+        cases = [
+            ("ceiling(_d7/2)", "ceiling(_d7/2)"),
+            ("ceil(n/2)", "ceiling(n/2)"),
+            ("ceiling(5/2)", "3"),
+            ("ceiling(-5/2)", "-2"),
+            ("Abs(a-b)", "Abs(a - b)"),
+            ("abs(a-b)", "Abs(a - b)"),
+            ("sign(a-b)", "sign(a - b)"),
+            ("Max(ceiling(n/2), Abs(a-b))", "Max(Abs(a - b), ceiling(n/2))"),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                expr = parse_symbolic_expression(text)
+                self.assertEqual(str(expr), expected)
+                self.assertEqual(str(ir.SymbolicDim(text) + 1), str(expr + 1))
+
+    def test_generated_expression_round_trip(self):
+        n = ir.SymbolicDim("n")
+        m = ir.SymbolicDim("m")
+        cases = [
+            (math.ceil(n / 2), 3),
+            (ir.SymbolicDim("sqrt((n-m)**2)") + 0, 3),
+            (math.trunc((n - m) / 2), 1),
+        ]
+        for dim, expected in cases:
+            with self.subTest(dim=dim):
+                # Reconstruct from text to discard the cached SymPy expression,
+                # as happens when a model is serialized and loaded again.
+                reloaded = ir.SymbolicDim(str(dim))
+                self.assertEqual(reloaded + 1, dim + 1)
+                self.assertEqual(reloaded.evaluate({"n": 5, "m": 2}), expected)
+
     def test_simple_identifier(self):
         """Test parsing a simple identifier."""
         result = parse_symbolic_expression("batch")

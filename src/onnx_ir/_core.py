@@ -1556,7 +1556,8 @@ class SymbolicDim(_protocols.SymbolicDimProtocol, _display.PrettyPrintable):
 
         The expression is parsed from the string representation and supports:
             - Basic arithmetic: +, -, *, /, //, **
-            - Functions: max(), min(), floor(), sqrt()
+            - Functions: max()/Max(), min()/Min(), floor(), ceil()/ceiling(),
+              abs()/Abs(), sign(), sqrt(), mod()/Mod()
             - Symbolic variables (identifiers)
             - Integer literals
         """

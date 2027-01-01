@@ -23,6 +23,11 @@ _ALLOWED_FUNCTIONS: dict[str, Callable[..., sympy.Expr]] = {
     "min": sympy.Min,
     "Min": sympy.Min,
     "floor": sympy.floor,
+    "ceil": sympy.ceiling,
+    "ceiling": sympy.ceiling,
+    "abs": sympy.Abs,
+    "Abs": sympy.Abs,
+    "sign": sympy.sign,
     "sqrt": sympy.sqrt,
     "mod": sympy.Mod,
     "Mod": sympy.Mod,
@@ -112,7 +117,8 @@ class _ExpressionParser:
 
     Supports:
         - Basic arithmetic: +, -, *, /, //, %, **
-        - Functions: max(), min(), floor(), sqrt()
+        - Functions: max()/Max(), min()/Min(), floor(), ceil()/ceiling(),
+          abs()/Abs(), sign(), sqrt(), mod()/Mod()
         - Symbolic variables (identifiers)
         - Integer literals
         - Parentheses for grouping
@@ -290,7 +296,8 @@ def parse_symbolic_expression(value: str) -> sympy.Expr:
 
     Supports:
         - Basic arithmetic: +, -, *, /, //, %, **
-        - Functions: max(), min(), floor(), sqrt()
+        - Functions: max()/Max(), min()/Min(), floor(), ceil()/ceiling(),
+          abs()/Abs(), sign(), sqrt(), mod()/Mod()
         - Symbolic variables (identifiers)
         - Integer literals
         - Parentheses for grouping
