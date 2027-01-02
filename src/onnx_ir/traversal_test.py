@@ -107,6 +107,24 @@ class RecursiveGraphIteratorGraphsAttrTest(unittest.TestCase):
         self.assertEqual(nodes[0].op_type, "Op2")
         self.assertEqual(nodes[1].op_type, "Op1")
 
+    def test_recursive_graph_iterator_skips_graph_ref_attributes(self):
+        """Test that graph-valued reference attributes in local functions are skipped."""
+        then_ref = ir.RefAttr("then_branch", "a", ir.AttributeType.GRAPH)
+        else_ref = ir.RefAttr("else_branch", "b", ir.AttributeType.GRAPH)
+        branches_ref = ir.RefAttr("branches", "c", ir.AttributeType.GRAPHS)
+        if_node = ir.Node(
+            "",
+            "If",
+            [],
+            attributes=[then_ref, else_ref, branches_ref],
+        )
+        graph = ir.Graph([], [], nodes=[if_node], name="fn_graph")
+        func = ir.Function(domain="local", name="Select", graph=graph, attributes=[])
+
+        nodes = list(traversal.RecursiveGraphIterator(func))
+        self.assertEqual([n.op_type for n in nodes], ["If"])
+        self.assertEqual([n.op_type for n in func.all_nodes()], ["If"])
+
 
 if __name__ == "__main__":
     unittest.main()
