@@ -131,7 +131,9 @@ class RecursiveGraphIteratorGraphsAttrTest(unittest.TestCase):
         )
 
         self.assertEqual([n.op_type for n in traversal.RecursiveGraphIterator(fn)], ["If"])
-        self.assertEqual([n.op_type for n in reversed(traversal.RecursiveGraphIterator(fn))], ["If"])
+        self.assertEqual(
+            [n.op_type for n in reversed(traversal.RecursiveGraphIterator(fn))], ["If"]
+        )
         self.assertEqual([n.op_type for n in fn.all_nodes()], ["If"])
 
 
