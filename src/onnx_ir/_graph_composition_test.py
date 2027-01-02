@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import os
+import tempfile
 import unittest
 
 import numpy as np
@@ -62,6 +64,34 @@ class GraphCompositionTest(unittest.TestCase):
         self.assertEqual(list(target.initializers), ["const"])
         self.assertEqual(target.opset_imports, {"custom": 1})
         self.assertEqual(target.outputs, [])
+
+    def test_renamed_external_tensor_has_independent_mapping(self):
+        with tempfile.TemporaryDirectory() as directory:
+            np.array([2], dtype=np.float32).tofile(os.path.join(directory, "weights.bin"))
+            tensor = ir.ExternalTensor(
+                "weights.bin",
+                offset=0,
+                length=4,
+                dtype=ir.DataType.FLOAT,
+                shape=ir.Shape([1]),
+                name="weight",
+                base_dir=directory,
+            )
+            tensor.numpy()
+            x = ir.Value(name="x")
+            weight = ir.Value(name="weight", const_value=tensor)
+            node = ir.Node("", "Add", [x, weight])
+            source = ir.Graph([x], node.outputs, nodes=[node], initializers=[weight])
+            actual = ir.Value(name="weight")
+            target = ir.Graph([actual], [], nodes=[])
+
+            source(actual)
+            copied = next(iter(target.initializers.values())).const_value
+            self.assertIsNot(copied, tensor)
+            copied.numpy()
+            copied.release()
+            np.testing.assert_array_equal(tensor.numpy(), [2])
+            tensor.release()
 
     def test_nested_graph_captures_are_remapped_and_names_do_not_shadow(self):
         x = ir.Value(name="x")

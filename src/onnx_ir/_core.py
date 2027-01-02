@@ -4033,6 +4033,9 @@ class Graph(_protocols.GraphProtocol, Sequence[Node], _display.PrettyPrintable):
             if name != value.name:
                 if value.const_value is not None:
                     value.const_value = copy.copy(value.const_value)
+                    if isinstance(value.const_value, ExternalTensor):
+                        value.const_value._array = None
+                        value.const_value.raw = None
                 value.name = name
 
         for value in initializers:
