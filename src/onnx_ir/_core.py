@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import abc
 import contextlib
+import copy
 import dataclasses
 import errno
 import heapq
@@ -3944,6 +3945,117 @@ class Graph(_protocols.GraphProtocol, Sequence[Node], _display.PrettyPrintable):
             allow_outer_scope_values=allow_outer_scope_values,
         )
         return cloner.clone_graph(self, deep_copy=deep_copy)
+
+    def __call__(self, *inputs: Value) -> tuple[Value, ...]:
+        """Copy this graph into the graph owning ``inputs`` and return its outputs.
+
+        All inputs must belong to the same graph. The source graph must be
+        topologically ordered and must not reference values from an outer scope.
+        An initializer that is also a graph input is replaced by the corresponding
+        argument rather than copied. Tensors are shared unless renaming a value
+        requires copying the tensor object.
+
+        The destination graph's outputs are not changed. Its opset imports are
+        extended with those of this graph; conflicting versions are rejected.
+        Graphs without inputs cannot be called because no destination can be inferred.
+
+        Raises:
+            ValueError: If the arguments, graph ownership, or opset imports are incompatible.
+        """
+        if len(inputs) != len(self.inputs):
+            raise ValueError(
+                f"Graph expects {len(self.inputs)} inputs, but received {len(inputs)}. "
+                "Provide one value for each graph input."
+            )
+        if not inputs:
+            raise ValueError("Cannot infer a destination graph without inputs.")
+        if any(not isinstance(value, Value) for value in inputs):
+            raise TypeError("Graph arguments must be Values belonging to the same graph.")
+        destination = inputs[0].graph
+        if destination is None or any(value.graph is not destination for value in inputs):
+            raise ValueError("All graph arguments must belong to the same destination graph.")
+        for domain, version in self.opset_imports.items():
+            if (
+                domain in destination.opset_imports
+                and destination.opset_imports[domain] != version
+            ):
+                raise ValueError(
+                    f"Opset version mismatch for domain {domain!r}: source uses {version}, "
+                    f"destination uses {destination.opset_imports[domain]}. "
+                    "Align the opset versions before composing the graphs."
+                )
+        replacements: dict[Value, Value] = {}
+        for formal, actual in zip(self.inputs, inputs):
+            if formal in replacements and replacements[formal] is not actual:
+                raise ValueError(
+                    "A repeated graph input received different values. "
+                    "Pass the same value for each occurrence."
+                )
+            replacements[formal] = actual
+
+        cloned = self.clone()
+        substitutions = dict(zip(cloned.inputs, inputs))
+        outputs = tuple(substitutions.get(value, value) for value in cloned.outputs)
+        cloned.inputs.clear()
+        cloned.outputs.clear()
+        initializers = [
+            value for value in cloned.initializers.values() if value not in substitutions
+        ]
+        cloned.initializers.clear()
+
+        used_values: set[str] = set()
+        used_nodes: set[str] = set()
+        for graph in (destination, *destination.subgraphs()):
+            for value in (*graph.inputs, *graph.outputs, *graph.initializers.values()):
+                if value.name:
+                    used_values.add(value.name)
+            for node in graph:
+                if node.name:
+                    used_nodes.add(node.name)
+                used_values.update(value.name for value in node.outputs if value.name)
+                used_values.update(
+                    value.name for value in node.inputs if value is not None and value.name
+                )
+
+        def unique(name: str, used: set[str]) -> str:
+            candidate = name
+            suffix = 1
+            while candidate in used:
+                candidate = f"{name}_{suffix}"
+                suffix += 1
+            used.add(candidate)
+            return candidate
+
+        def rename_value(value: Value) -> None:
+            if value.name is None:
+                return
+            name = unique(value.name, used_values)
+            if name != value.name:
+                if value.const_value is not None:
+                    value.const_value = copy.copy(value.const_value)
+                value.name = name
+
+        for value in initializers:
+            rename_value(value)
+        for graph in (cloned, *cloned.subgraphs()):
+            if graph is not cloned:
+                for value in dict.fromkeys((*graph.inputs, *graph.initializers.values())):
+                    rename_value(value)
+            for node in graph:
+                if node.name:
+                    node.name = unique(node.name, used_nodes)
+                for value in node.outputs:
+                    rename_value(value)
+
+        nodes = list(cloned)
+        cloned.remove(nodes)
+        for formal, actual in substitutions.items():
+            formal.replace_all_uses_with(actual)
+        for value in initializers:
+            destination.initializers.add(value)
+        destination.extend(nodes)
+        destination.opset_imports.update(self.opset_imports)
+        return outputs
 
     # Mutation methods
     def append(self, node: Node, /) -> None:
